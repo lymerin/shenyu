@@ -20,8 +20,6 @@ package org.apache.shenyu.k8s.parser;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
-import io.kubernetes.client.openapi.models.V1EndpointAddress;
-import io.kubernetes.client.openapi.models.V1EndpointSubset;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1HTTPIngressPath;
 import io.kubernetes.client.openapi.models.V1Ingress;
@@ -31,9 +29,7 @@ import io.kubernetes.client.openapi.models.V1IngressServiceBackend;
 import io.kubernetes.client.openapi.models.V1IngressTLS;
 import io.kubernetes.client.openapi.models.V1Secret;
 import io.kubernetes.client.openapi.models.V1Service;
-import io.kubernetes.client.openapi.models.V1ServiceBackendPort;
 import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.shenyu.common.config.ssl.SslCrtAndKeyStream;
 import org.apache.shenyu.common.dto.ConditionData;
@@ -50,9 +46,14 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.common.enums.SelectorTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shenyu.k8s.common.IngressBackendPort;
 import org.apache.shenyu.k8s.common.IngressConfiguration;
 import org.apache.shenyu.k8s.common.IngressConstants;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ResolvedEndpoint;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,9 +69,13 @@ import java.util.Objects;
 public class GrpcParser implements K8sResourceParser<V1Ingress> {
     private static final Logger LOG = LoggerFactory.getLogger(GrpcParser.class);
 
+    private static final int DEFAULT_BACKEND_WEIGHT = 50;
+
+    private static final int DEFAULT_UPSTREAM_WEIGHT = 100;
+
     private final Lister<V1Service> serviceLister;
 
-    private final Lister<V1Endpoints> endpointsLister;
+    private final ServiceEndpointDiscovery endpointDiscovery;
 
     /**
      * GrpcIngressParser Constructor.
@@ -79,8 +84,18 @@ public class GrpcParser implements K8sResourceParser<V1Ingress> {
      * @param endpointsInformer endpointsInformer
      */
     public GrpcParser(final Lister<V1Service> serviceInformer, final Lister<V1Endpoints> endpointsInformer) {
-        this.serviceLister = serviceInformer;
-        this.endpointsLister = endpointsInformer;
+        this(serviceInformer, new LegacyEndpointsDiscovery(endpointsInformer));
+    }
+
+    /**
+     * GrpcParser Constructor using unified {@link ServiceEndpointDiscovery}.
+     *
+     * @param serviceLister serviceLister
+     * @param endpointDiscovery endpointDiscovery
+     */
+    public GrpcParser(final Lister<V1Service> serviceLister, final ServiceEndpointDiscovery endpointDiscovery) {
+        this.serviceLister = serviceLister;
+        this.endpointDiscovery = Objects.requireNonNull(endpointDiscovery, "endpointDiscovery must not be null");
     }
 
     /**
@@ -148,90 +163,40 @@ public class GrpcParser implements K8sResourceParser<V1Ingress> {
     }
 
     private List<GrpcUpstream> parseDefaultService(final V1IngressBackend defaultBackend, final String namespace) {
-        List<GrpcUpstream> defaultUpstreamList = new ArrayList<>();
-        if (Objects.nonNull(defaultBackend) && Objects.nonNull(defaultBackend.getService())) {
-            String serviceName = defaultBackend.getService().getName();
-            // shenyu routes directly to the container
-            V1Endpoints v1Endpoints = endpointsLister.namespace(namespace).get(serviceName);
-            if (Objects.isNull(v1Endpoints)) {
-                LOG.info("Endpoints {} not found for grpc default backend", serviceName);
-                return defaultUpstreamList;
-            }
-            List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
-            if (Objects.isNull(subsets) || CollectionUtils.isEmpty(subsets)) {
-                LOG.info("Endpoints {} do not have subsets", serviceName);
-            } else {
-                for (V1EndpointSubset subset : subsets) {
-                    List<V1EndpointAddress> addresses = subset.getAddresses();
-                    if (Objects.isNull(addresses) || CollectionUtils.isEmpty(addresses)) {
-                        continue;
-                    }
-                    for (V1EndpointAddress address : addresses) {
-                        String upstreamIp = address.getIp();
-                        String defaultPort = parsePort(defaultBackend.getService());
-                        if (Objects.nonNull(defaultPort)) {
-                            GrpcUpstream upstream = GrpcUpstream.builder()
-                                    .upstreamUrl(upstreamIp + ":" + defaultPort)
-                                    .weight(50).build();
-                            defaultUpstreamList.add(upstream);
-                        }
-                    }
-                }
-            }
-        }
-        return defaultUpstreamList;
+        return resolveGrpcUpstreams(defaultBackend, namespace, DEFAULT_BACKEND_WEIGHT);
     }
 
     private List<GrpcUpstream> parseUpstream(final V1IngressBackend backend, final String namespace) {
-        List<GrpcUpstream> upstreamList = new ArrayList<>();
-        if (Objects.nonNull(backend) && Objects.nonNull(backend.getService()) && Objects.nonNull(backend.getService().getName())) {
-            String serviceName = backend.getService().getName();
-            // shenyu routes directly to the container
-            V1Endpoints v1Endpoints = endpointsLister.namespace(namespace).get(serviceName);
-            if (Objects.isNull(v1Endpoints)) {
-                LOG.info("Endpoints {} not found for grpc upstream", serviceName);
-                return upstreamList;
-            }
-            List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
-
-            if (Objects.isNull(subsets) || CollectionUtils.isEmpty(subsets)) {
-                LOG.info("Endpoints {} do not have subsets", serviceName);
-            } else {
-                for (V1EndpointSubset subset : subsets) {
-                    List<V1EndpointAddress> addresses = subset.getAddresses();
-                    if (Objects.isNull(addresses) || addresses.isEmpty()) {
-                        continue;
-                    }
-                    for (V1EndpointAddress address : addresses) {
-                        String upstreamIp = address.getIp();
-                        String defaultPort = parsePort(backend.getService());
-                        if (Objects.nonNull(defaultPort)) {
-                            GrpcUpstream upstream = GrpcUpstream.builder()
-                                    .upstreamUrl(upstreamIp + ":" + defaultPort)
-                                    .weight(100).build();
-                            upstreamList.add(upstream);
-                        }
-                    }
-                }
-            }
-        }
-        return upstreamList;
+        return resolveGrpcUpstreams(backend, namespace, DEFAULT_UPSTREAM_WEIGHT);
     }
 
-    private String parsePort(final V1IngressServiceBackend service) {
-        V1ServiceBackendPort servicePort = service.getPort();
-        if (Objects.nonNull(servicePort)) {
-            Integer portNumber = servicePort.getNumber();
-            if (Objects.nonNull(portNumber) && portNumber > 0) {
-                return String.valueOf(portNumber);
-            } else {
-                String servicePortName = servicePort.getName();
-                if (Objects.nonNull(servicePortName) && StringUtils.isNoneBlank(servicePortName.trim())) {
-                    return servicePortName.trim();
-                }
-            }
+    private List<GrpcUpstream> resolveGrpcUpstreams(final V1IngressBackend backend, final String namespace,
+                                                    final int weight) {
+        List<GrpcUpstream> upstreamList = new ArrayList<>();
+        if (Objects.isNull(backend) || Objects.isNull(backend.getService())
+                || Objects.isNull(backend.getService().getName())) {
+            return upstreamList;
         }
-        return null;
+        V1IngressServiceBackend serviceBackend = backend.getService();
+        IngressBackendPort backendPort = IngressBackendPort.from(serviceBackend.getPort());
+        if (Objects.isNull(backendPort)) {
+            return upstreamList;
+        }
+        String serviceName = serviceBackend.getName();
+        Lister<V1Service> nsLister = Objects.nonNull(serviceLister) ? serviceLister.namespace(namespace) : null;
+        V1Service service = Objects.nonNull(nsLister) ? nsLister.get(serviceName) : null;
+        ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(namespace, serviceName, service);
+        List<ResolvedEndpoint> routable = snapshot.selectRoutableForPort(service, backendPort,
+                ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        if (routable.isEmpty() && Objects.isNull(service)) {
+            routable = snapshot.selectRoutableForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        }
+        for (ResolvedEndpoint endpoint : routable) {
+            upstreamList.add(GrpcUpstream.builder()
+                    .upstreamUrl(endpoint.authority())
+                    .weight(weight).build());
+        }
+        return upstreamList;
     }
 
     private List<IngressConfiguration> parseIngressRule(final V1IngressRule ingressRule,

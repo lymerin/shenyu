@@ -20,8 +20,6 @@ package org.apache.shenyu.k8s.parser;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
-import io.kubernetes.client.openapi.models.V1EndpointAddress;
-import io.kubernetes.client.openapi.models.V1EndpointSubset;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1HTTPIngressPath;
 import io.kubernetes.client.openapi.models.V1Ingress;
@@ -31,9 +29,7 @@ import io.kubernetes.client.openapi.models.V1IngressServiceBackend;
 import io.kubernetes.client.openapi.models.V1IngressTLS;
 import io.kubernetes.client.openapi.models.V1Secret;
 import io.kubernetes.client.openapi.models.V1Service;
-import io.kubernetes.client.openapi.models.V1ServiceBackendPort;
 import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.shenyu.common.config.ssl.SslCrtAndKeyStream;
 import org.apache.shenyu.common.dto.ConditionData;
@@ -50,9 +46,14 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.RpcTypeEnum;
 import org.apache.shenyu.common.enums.SelectorTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shenyu.k8s.common.IngressBackendPort;
 import org.apache.shenyu.k8s.common.IngressConfiguration;
 import org.apache.shenyu.k8s.common.IngressConstants;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ResolvedEndpoint;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -72,9 +73,13 @@ public class DubboIngressParser implements K8sResourceParser<V1Ingress> {
 
     private static final Logger LOG = LoggerFactory.getLogger(DubboIngressParser.class);
 
+    private static final int DEFAULT_WEIGHT = 100;
+
+    private static final String DEFAULT_DUBBO_PROTOCOL = "dubbo://";
+
     private final Lister<V1Service> serviceLister;
 
-    private final Lister<V1Endpoints> endpointsLister;
+    private final ServiceEndpointDiscovery endpointDiscovery;
 
     /**
      * DubboIngressParser Constructor.
@@ -83,8 +88,18 @@ public class DubboIngressParser implements K8sResourceParser<V1Ingress> {
      * @param endpointsInformer endpointsInformer
      */
     public DubboIngressParser(final Lister<V1Service> serviceInformer, final Lister<V1Endpoints> endpointsInformer) {
-        this.serviceLister = serviceInformer;
-        this.endpointsLister = endpointsInformer;
+        this(serviceInformer, new LegacyEndpointsDiscovery(endpointsInformer));
+    }
+
+    /**
+     * DubboIngressParser Constructor using unified {@link ServiceEndpointDiscovery}.
+     *
+     * @param serviceLister serviceLister
+     * @param endpointDiscovery endpointDiscovery
+     */
+    public DubboIngressParser(final Lister<V1Service> serviceLister, final ServiceEndpointDiscovery endpointDiscovery) {
+        this.serviceLister = serviceLister;
+        this.endpointDiscovery = Objects.requireNonNull(endpointDiscovery, "endpointDiscovery must not be null");
     }
 
     /**
@@ -156,62 +171,38 @@ public class DubboIngressParser implements K8sResourceParser<V1Ingress> {
     private List<DubboUpstream> getDefaultDubboRouteConfig(final V1IngressBackend defaultBackend, final String namespace) {
         List<DubboUpstream> dubboUpstreamList = new ArrayList<>();
         if (Objects.nonNull(defaultBackend) && Objects.nonNull(defaultBackend.getService())) {
-            String serviceName = defaultBackend.getService().getName();
-            // shenyu routes directly to the container
-            V1Endpoints v1Endpoints = endpointsLister.namespace(namespace).get(serviceName);
-            if (Objects.isNull(v1Endpoints)) {
-                throw new EndpointsUnavailableException(namespace, serviceName);
-            }
-            List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
-            if (Objects.isNull(subsets) || CollectionUtils.isEmpty(subsets)) {
-                LOG.info("Endpoints {} do not have subsets", serviceName);
-            } else {
-                for (V1EndpointSubset subset : subsets) {
-                    List<V1EndpointAddress> addresses = subset.getAddresses();
-                    if (Objects.isNull(addresses) || CollectionUtils.isEmpty(addresses)) {
-                        continue;
-                    }
-                    for (V1EndpointAddress address : addresses) {
-                        String upstreamIp = address.getIp();
-                        String defaultPort = parsePort(defaultBackend.getService());
-                        if (StringUtils.isNotBlank(upstreamIp) && Objects.nonNull(defaultPort)) {
-                            DubboUpstream upstream = DubboUpstream.builder()
-                                    .upstreamUrl(upstreamIp + ":" + defaultPort)
-                                    .weight(100)
-                                    .protocol("dubbo://")
-                                    .warmup(0)
-                                    .status(true)
-                                    .upstreamHost("")
-                                    .build();
-                            dubboUpstreamList.add(upstream);
-                        }
-                    }
-                }
-            }
-            if (dubboUpstreamList.isEmpty()) {
-                throw new EndpointsUnavailableException(namespace, serviceName);
+            List<ResolvedEndpoint> routable = resolveRoutableOrThrow(defaultBackend.getService(), namespace);
+            for (ResolvedEndpoint endpoint : routable) {
+                dubboUpstreamList.add(DubboUpstream.builder()
+                        .upstreamUrl(endpoint.authority())
+                        .weight(DEFAULT_WEIGHT)
+                        .protocol(DEFAULT_DUBBO_PROTOCOL)
+                        .warmup(0)
+                        .status(true)
+                        .upstreamHost("")
+                        .build());
             }
         }
         return dubboUpstreamList;
     }
 
-    private String parsePort(final V1IngressServiceBackend service) {
-        V1ServiceBackendPort servicePort = service.getPort();
-        if (Objects.nonNull(servicePort)) {
-            Integer portNumber = servicePort.getNumber();
-            if (Objects.nonNull(portNumber) && portNumber > 0) {
-                return String.valueOf(portNumber);
-            } else {
-                String servicePortName = servicePort.getName();
-                if (Objects.nonNull(servicePortName)) {
-                    String trim = servicePortName.trim();
-                    if (StringUtils.isNoneBlank(trim)) {
-                        return trim;
-                    }
-                }
-            }
+    private List<ResolvedEndpoint> resolveRoutableOrThrow(final V1IngressServiceBackend serviceBackend,
+                                                          final String namespace) {
+        String serviceName = serviceBackend.getName();
+        IngressBackendPort backendPort = IngressBackendPort.from(serviceBackend.getPort());
+        Lister<V1Service> nsLister = Objects.nonNull(serviceLister) ? serviceLister.namespace(namespace) : null;
+        V1Service service = Objects.nonNull(nsLister) ? nsLister.get(serviceName) : null;
+        ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(namespace, serviceName, service);
+        List<ResolvedEndpoint> routable = Objects.isNull(backendPort)
+                ? Collections.emptyList()
+                : snapshot.selectRoutableForPort(service, backendPort, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        if (routable.isEmpty() && Objects.isNull(service) && Objects.nonNull(backendPort)) {
+            routable = snapshot.selectRoutableForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
         }
-        return null;
+        if (routable.isEmpty()) {
+            throw new EndpointsUnavailableException(namespace, serviceName);
+        }
+        return routable;
     }
 
     private List<IngressConfiguration> parseIngressRule(final V1IngressRule ingressRule,
@@ -350,46 +341,22 @@ public class DubboIngressParser implements K8sResourceParser<V1Ingress> {
         List<DubboUpstream> upstreamList = new ArrayList<>();
         if (Objects.nonNull(path) && Objects.nonNull(path.getBackend())
                 && Objects.nonNull(path.getBackend().getService()) && Objects.nonNull(path.getBackend().getService().getName())) {
-            String serviceName = path.getBackend().getService().getName();
-            V1Endpoints v1Endpoints = endpointsLister.namespace(namespace).get(serviceName);
-            if (Objects.isNull(v1Endpoints)) {
-                throw new EndpointsUnavailableException(namespace, serviceName);
-            }
-            List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
+            List<ResolvedEndpoint> routable = resolveRoutableOrThrow(path.getBackend().getService(), namespace);
             String[] protocols = null;
-            if (Objects.nonNull(annotations) && annotations.containsKey(IngressConstants.UPSTREAMS_PROTOCOL_ANNOTATION_KEY)
-                    && Objects.nonNull(annotations.get(IngressConstants.UPSTREAMS_PROTOCOL_ANNOTATION_KEY))) {
+            if (Objects.nonNull(annotations) && Objects.nonNull(annotations.get(IngressConstants.UPSTREAMS_PROTOCOL_ANNOTATION_KEY))) {
                 protocols = annotations.get(IngressConstants.UPSTREAMS_PROTOCOL_ANNOTATION_KEY).split(",");
             }
-            if (Objects.isNull(subsets) || CollectionUtils.isEmpty(subsets)) {
-                LOG.info("Endpoints {} do not have subsets", serviceName);
-            } else {
-                for (V1EndpointSubset subset : subsets) {
-                    List<V1EndpointAddress> addresses = subset.getAddresses();
-                    if (Objects.isNull(addresses) || addresses.isEmpty()) {
-                        continue;
-                    }
-                    for (int i = 0; i < addresses.size(); i++) {
-                        V1EndpointAddress address = addresses.get(i);
-                        String upstreamIp = address.getIp();
-                        String defaultPort = parsePort(path.getBackend().getService());
-                        if (StringUtils.isNotBlank(upstreamIp) && Objects.nonNull(defaultPort)) {
-                            String upstreamProtocol = Objects.isNull(protocols) || i >= protocols.length ? "dubbo://" : protocols[i];
-                            DubboUpstream upstream = DubboUpstream.builder()
-                                    .upstreamUrl(upstreamIp + ":" + defaultPort)
-                                    .weight(100)
-                                    .protocol(upstreamProtocol)
-                                    .warmup(0)
-                                    .status(true)
-                                    .upstreamHost("")
-                                    .build();
-                            upstreamList.add(upstream);
-                        }
-                    }
-                }
-            }
-            if (upstreamList.isEmpty()) {
-                throw new EndpointsUnavailableException(namespace, serviceName);
+            for (int i = 0; i < routable.size(); i++) {
+                String upstreamProtocol = Objects.isNull(protocols) || i >= protocols.length
+                        ? DEFAULT_DUBBO_PROTOCOL : protocols[i];
+                upstreamList.add(DubboUpstream.builder()
+                        .upstreamUrl(routable.get(i).authority())
+                        .weight(DEFAULT_WEIGHT)
+                        .protocol(upstreamProtocol)
+                        .warmup(0)
+                        .status(true)
+                        .upstreamHost("")
+                        .build());
             }
         }
         return upstreamList;
