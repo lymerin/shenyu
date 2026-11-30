@@ -239,6 +239,9 @@ public class DividePlugin extends AbstractShenyuPlugin {
                         .weight(requestedUpstream.getWeight())
                         .warmup(requestedUpstream.getWarmup())
                         .status(requestedUpstream.isStatus())
+                        .group(requestedUpstream.getGroup())
+                        .version(requestedUpstream.getVersion())
+                        .instanceId(requestedUpstream.getInstanceId())
                         .build();
             } else {
                 upstream = LoadbalancerUtils.getForExchange(breakeredUpstreamList, ruleHandle.getLoadBalance(), exchange);

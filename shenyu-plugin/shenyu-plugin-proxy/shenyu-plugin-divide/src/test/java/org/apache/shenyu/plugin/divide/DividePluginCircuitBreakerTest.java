@@ -24,6 +24,8 @@ import org.apache.shenyu.common.dto.convert.rule.impl.DivideRuleHandle;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.loadbalancer.cache.UpstreamCacheManager;
 import org.apache.shenyu.loadbalancer.entity.Upstream;
+import org.apache.shenyu.loadbalancer.spi.AdaptiveLoadBalancer;
+import org.apache.shenyu.loadbalancer.spi.AdaptiveOutcome;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.context.ShenyuContext;
 import org.apache.shenyu.plugin.api.result.DefaultShenyuResult;
@@ -427,6 +429,33 @@ public final class DividePluginCircuitBreakerTest {
         StepVerifier.create(dividePlugin.doExecute(specified, chain, selectorData, ruleData)).verifyComplete();
         assertEquals(healthy.buildDomain(), specified.getAttribute(Constants.HTTP_DOMAIN));
         assertNotNull(UpstreamCircuitBreaker.getInstance().acquireHalfOpenProbe(breakerKey));
+    }
+
+    @Test
+    public void testSpecifiedDomainPreservesInstanceIdForAdaptiveFeedback() {
+        Upstream target = Upstream.builder()
+                .protocol("http://")
+                .url("127.0.0.1:9095")
+                .group("g1")
+                .version("v1")
+                .instanceId("pod-uid-spec")
+                .build();
+        when(UpstreamCacheManager.getInstance().findUpstreamListBySelectorId(SELECTOR_ID))
+                .thenAnswer(invocation -> new ArrayList<>(List.of(target)));
+        DividePluginDataHandler.CACHED_HANDLE.get().obtainHandle(CacheKeyUtils.INST.getKey(ruleData)).setLoadBalance("adaptive");
+        ServerWebExchange specified = MockServerWebExchange.from(MockServerHttpRequest.get("http://localhost/test")
+                .header(Constants.SPECIFY_DOMAIN, target.getUrl()).build());
+        specified.getAttributes().put(Constants.CONTEXT, new ShenyuContext());
+        when(chain.execute(specified)).thenReturn(Mono.empty());
+
+        try (MockedStatic<AdaptiveLoadBalancer> adaptiveMock = mockStatic(AdaptiveLoadBalancer.class)) {
+            StepVerifier.create(dividePlugin.doExecute(specified, chain, selectorData, ruleData)).verifyComplete();
+            adaptiveMock.verify(() -> AdaptiveLoadBalancer.feedback(
+                    org.mockito.ArgumentMatchers.argThat(u -> target.identity().equals(u.identity())
+                            && "pod-uid-spec".equals(u.getInstanceId())),
+                    org.mockito.ArgumentMatchers.anyLong(),
+                    org.mockito.ArgumentMatchers.eq(AdaptiveOutcome.SUCCESS)));
+        }
     }
 
     private ServerWebExchange newExchange() {

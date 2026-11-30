@@ -336,7 +336,12 @@ public class HTTPRouteReconciler implements Reconciler {
 
     private void applyConfig(final ShenyuMemoryConfig config, final String namespace, final String routeName) {
         for (IngressConfiguration routeConfig : config.getRouteConfigList()) {
-            shenyuCacheRepository.saveOrUpdateSelectorData(routeConfig.getSelectorData());
+            if (Objects.nonNull(routeConfig.getDiscoveryUpstreams())) {
+                shenyuCacheRepository.saveOrUpdateSelectorData(
+                        routeConfig.getSelectorData(), routeConfig.getDiscoveryUpstreams());
+            } else {
+                shenyuCacheRepository.saveOrUpdateSelectorData(routeConfig.getSelectorData());
+            }
             if (CollectionUtils.isNotEmpty(routeConfig.getRuleDataList())) {
                 shenyuCacheRepository.saveOrUpdateRuleData(routeConfig.getRuleDataList().get(0));
             }

@@ -91,8 +91,12 @@ Consequences that the rest of this document depends on:
 - Informers resync every 60s; ReferenceGrant changes and Namespace create, label update or delete
   events additionally re-queue affected routes. Namespace events include previously rejected routes.
 - Gateway API mode requires cluster-scoped `get`, `list` and `watch` access to core `namespaces`,
-  in addition to Services/Endpoints and Gateway API resources. Namespace informer sync participates
-  in `k8sCacheReadiness`; its lifecycle is owned by the HTTPRoute informer factory.
+  `services`, `discovery.k8s.io/v1` `endpointslices` (or legacy core `endpoints` when falling back),
+  and Gateway API resources. Backend discovery defaults to `shenyu.k8s.discovery.mode=AUTO`
+  (probes `discovery.k8s.io/v1` EndpointSlices on Kubernetes >= 1.21 and falls back to legacy
+  `core/v1` Endpoints with a warning if unavailable or unauthorized; set `ENDPOINTSLICE` to fail
+  fast or `ENDPOINTS` to force legacy mode). Namespace and active discovery informer sync
+  participate in `k8sCacheReadiness`; their lifecycle is owned by the HTTPRoute informer factory.
 
 ## 3. Resource support
 
