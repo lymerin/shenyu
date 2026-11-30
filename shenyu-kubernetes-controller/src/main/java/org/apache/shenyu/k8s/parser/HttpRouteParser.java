@@ -20,17 +20,13 @@ package org.apache.shenyu.k8s.parser;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import io.kubernetes.client.custom.IntOrString;
 import io.kubernetes.client.informer.cache.Lister;
-import io.kubernetes.client.openapi.models.CoreV1EndpointPort;
-import io.kubernetes.client.openapi.models.V1EndpointAddress;
-import io.kubernetes.client.openapi.models.V1EndpointSubset;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1Service;
-import io.kubernetes.client.openapi.models.V1ServicePort;
+import io.kubernetes.client.openapi.models.V1ServiceBackendPort;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
-import org.apache.commons.collections4.CollectionUtils;
 import org.apache.shenyu.common.dto.ConditionData;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.rule.impl.DivideRuleHandle;
@@ -43,19 +39,23 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.SelectorTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.k8s.common.GatewayApiConstants;
+import org.apache.shenyu.k8s.common.IngressBackendPort;
 import org.apache.shenyu.k8s.common.IngressConfiguration;
 import org.apache.shenyu.k8s.common.JsonFields;
 import org.apache.shenyu.k8s.common.ReferenceGrants;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.DiscoveryUpstreamConverter;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ResolvedEndpoint;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointSnapshot;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -94,18 +94,49 @@ public class HttpRouteParser {
     /** Loopback port 1 has no listener in the pod: connections are refused instantly, failing the invalid share with a 500. */
     private static final String FAIL_TARGET_URL = "127.0.0.1:1";
 
-    private final Lister<V1Endpoints> endpointsLister;
+    private static final String HTTP_PROTOCOL = "http://";
+
+    private final ServiceEndpointDiscovery endpointDiscovery;
 
     private final Lister<V1Service> serviceLister;
 
     private final Lister<DynamicKubernetesObject> referenceGrantLister;
 
+    /**
+     * Create an HTTPRoute parser backed by a legacy {@link V1Endpoints} lister.
+     *
+     * @param endpointsLister endpoints lister
+     * @param serviceLister service lister
+     * @param referenceGrantLister ReferenceGrant lister
+     */
     public HttpRouteParser(final Lister<V1Endpoints> endpointsLister,
                            final Lister<V1Service> serviceLister,
                            final Lister<DynamicKubernetesObject> referenceGrantLister) {
-        this.endpointsLister = endpointsLister;
+        this(new LegacyEndpointsDiscovery(endpointsLister), serviceLister, referenceGrantLister);
+    }
+
+    /**
+     * Create an HTTPRoute parser backed by the unified {@link ServiceEndpointDiscovery}.
+     *
+     * @param endpointDiscovery endpoint discovery abstraction (EndpointSlice or legacy Endpoints)
+     * @param serviceLister service lister
+     * @param referenceGrantLister ReferenceGrant lister
+     */
+    public HttpRouteParser(final ServiceEndpointDiscovery endpointDiscovery,
+                           final Lister<V1Service> serviceLister,
+                           final Lister<DynamicKubernetesObject> referenceGrantLister) {
+        this.endpointDiscovery = Objects.requireNonNull(endpointDiscovery, "endpointDiscovery must not be null");
         this.serviceLister = serviceLister;
         this.referenceGrantLister = referenceGrantLister;
+    }
+
+    /**
+     * Whether the underlying backend discovery cache has completed initial sync.
+     *
+     * @return true when synced
+     */
+    public boolean isDiscoverySynced() {
+        return endpointDiscovery.hasSynced();
     }
 
     /**
@@ -181,7 +212,7 @@ public class HttpRouteParser {
         if (result.upstreams.isEmpty()) {
             return;
         }
-        emitRuleSelectors(rule, hostnames, namespace, routeName, ruleIndex, routeConfigList, result.upstreams, handle);
+        emitRuleSelectors(rule, hostnames, namespace, routeName, ruleIndex, routeConfigList, result, handle);
     }
 
     /**
@@ -191,7 +222,7 @@ public class HttpRouteParser {
     private void emitRuleSelectors(final JsonObject rule, final List<String> hostnames, final String namespace,
                                    final String routeName, final int ruleIndex,
                                    final List<IngressConfiguration> routeConfigList,
-                                   final List<DivideUpstream> upstreamList, final DivideRuleHandle handle) {
+                                   final BackendResolveResult backendResult, final DivideRuleHandle handle) {
         // One selector per hostname: AND semantics cannot express "any of these hostnames".
         JsonArray matches = JsonFields.getJsonArray(rule, "matches");
         if (Objects.nonNull(matches) && !matches.isEmpty()) {
@@ -204,12 +235,12 @@ public class HttpRouteParser {
                 appendMatchConditions(matchConditions, match);
                 if (hostnames.isEmpty()) {
                     addSelectorRule(routeConfigList, namespace, routeName, ruleIndex, null,
-                            matchIndex, selectorSort(null, match, ruleIndex), matchConditions, upstreamList, handle);
+                            matchIndex, selectorSort(null, match, ruleIndex), matchConditions, backendResult, handle);
                 } else {
                     for (String hostname : hostnames) {
                         addSelectorRule(routeConfigList, namespace, routeName, ruleIndex,
                                 hostname, matchIndex, selectorSort(hostname, match, ruleIndex),
-                                composeConditions(hostname, matchConditions), upstreamList, handle);
+                                composeConditions(hostname, matchConditions), backendResult, handle);
                     }
                 }
             }
@@ -218,12 +249,12 @@ public class HttpRouteParser {
             JsonObject noMatch = new JsonObject();
             if (hostnames.isEmpty()) {
                 addSelectorRule(routeConfigList, namespace, routeName, ruleIndex, null,
-                        0, selectorSort(null, noMatch, ruleIndex), new ArrayList<>(), upstreamList, handle);
+                        0, selectorSort(null, noMatch, ruleIndex), new ArrayList<>(), backendResult, handle);
             } else {
                 for (String hostname : hostnames) {
                     addSelectorRule(routeConfigList, namespace, routeName, ruleIndex,
                             hostname, 0, selectorSort(hostname, noMatch, ruleIndex),
-                            composeConditions(hostname, new ArrayList<>()), upstreamList, handle);
+                            composeConditions(hostname, new ArrayList<>()), backendResult, handle);
                 }
             }
         }
@@ -232,7 +263,8 @@ public class HttpRouteParser {
     private void addSelectorRule(final List<IngressConfiguration> routeConfigList,
                                  final String namespace, final String routeName, final int ruleIndex,
                                  final String hostname, final int matchIndex, final int sort,
-                                 final List<ConditionData> conditions, final List<DivideUpstream> upstreamList, final DivideRuleHandle handle) {
+                                 final List<ConditionData> conditions, final BackendResolveResult backendResult,
+                                 final DivideRuleHandle handle) {
         // A CUSTOM_FLOW selector with no conditions never matches; match-all fills the gap.
         if (conditions.isEmpty()) {
             conditions.add(matchAllCondition());
@@ -243,9 +275,10 @@ public class HttpRouteParser {
         String selectorName = routeName + "-rule-" + ruleIndex + hostComponent + "-m" + matchIndex;
         // Only the selector is padded: rules compete only within their own selector, so padding them would add nothing.
         SelectorData selectorData = buildSelectorData(selectorId, selectorName, sort,
-                padToConditionFloor(conditions), upstreamList);
+                padToConditionFloor(conditions), backendResult.upstreams);
         RuleData ruleData = buildRuleData(ruleId, selectorId, selectorName, conditions, handle);
-        routeConfigList.add(new IngressConfiguration(selectorData, List.of(ruleData), null));
+        routeConfigList.add(new IngressConfiguration(selectorData, List.of(ruleData), null,
+                backendResult.discoveryUpstreams));
     }
 
     /** Pad to the fixed condition count so the precedence-encoded sort alone decides (see class javadoc). */
@@ -388,6 +421,7 @@ public class HttpRouteParser {
     private BackendResolveResult parseBackendRefs(final JsonArray backendRefs, final String namespace,
                                                   final String routeName) {
         List<ResolvedBackend> backends = new ArrayList<>();
+        List<ResolvedEndpoint> nonRoutable = new ArrayList<>();
         int unresolvedCount = 0;
         int invalidWeightedShare = 0;
         String unresolvedReason = null;
@@ -396,6 +430,7 @@ public class HttpRouteParser {
                 continue;
             }
             BackendRefOutcome outcome = resolveBackendRef(element.getAsJsonObject(), namespace, routeName);
+            nonRoutable.addAll(outcome.nonRoutable);
             if (Objects.nonNull(outcome.unresolvedReason)) {
                 unresolvedCount++;
                 invalidWeightedShare += Math.max(0, outcome.declaredWeight);
@@ -404,182 +439,153 @@ public class HttpRouteParser {
                 }
                 continue;
             }
-            backends.add(new ResolvedBackend(outcome.declaredWeight, outcome.urls));
+            backends.add(new ResolvedBackend(outcome.declaredWeight, outcome.endpoints, false));
         }
         // One fail-target entry with exactly the invalid share keeps the split proportional.
         if (invalidWeightedShare > 0) {
-            backends.add(new ResolvedBackend(invalidWeightedShare, List.of(FAIL_TARGET_URL)));
+            backends.add(new ResolvedBackend(invalidWeightedShare, List.of(), true));
         }
-        return new BackendResolveResult(buildUpstreams(backends), unresolvedCount, unresolvedReason);
+        return buildBackendResult(backends, nonRoutable, unresolvedCount, unresolvedReason);
     }
 
-    /** Spread declared weights over endpoints with one common scale factor, so aggregate weights stay proportional regardless of replica counts. */
-    private List<DivideUpstream> buildUpstreams(final List<ResolvedBackend> backends) {
-        long scale = 1;
-        for (ResolvedBackend backend : backends) {
-            if (!backend.urls.isEmpty()) {
-                scale = Math.max(scale, divideRoundingUp(backend.urls.size(), backend.declaredWeight));
-            }
-        }
+    /** Spread declared weights over routable endpoints with one common scale factor, carrying draining/notReady entries for lifecycle tracking. */
+    private BackendResolveResult buildBackendResult(final List<ResolvedBackend> backends,
+                                                    final List<ResolvedEndpoint> nonRoutable,
+                                                    final int unresolvedCount,
+                                                    final String unresolvedReason) {
+        long scale = computeWeightScale(backends);
         List<DivideUpstream> upstreams = new ArrayList<>();
+        List<DiscoveryUpstreamData> discoveryUpstreams = new ArrayList<>();
+        boolean hasRichMetadata = !nonRoutable.isEmpty();
         for (ResolvedBackend backend : backends) {
-            if (backend.urls.isEmpty()) {
+            int count = backend.failTarget ? 1 : backend.endpoints.size();
+            if (count == 0) {
                 continue;
             }
             int perEndpointWeight = Math.max(1, (int) Math.min(Integer.MAX_VALUE,
-                    Math.round(backend.declaredWeight * (double) scale / backend.urls.size())));
-            for (String url : backend.urls) {
-                DivideUpstream upstream = new DivideUpstream();
-                upstream.setUpstreamUrl(url);
-                upstream.setWeight(perEndpointWeight);
-                upstream.setProtocol("http://");
-                upstream.setWarmup(0);
-                upstream.setStatus(true);
-                upstream.setUpstreamHost("");
-                // Constant timestamp keeps the handle json byte-identical for the unchanged-check.
-                upstream.setTimestamp(0L);
-                upstreams.add(upstream);
+                    Math.round(backend.declaredWeight * (double) scale / count)));
+            if (backend.failTarget) {
+                upstreams.add(newDivideUpstream(FAIL_TARGET_URL, perEndpointWeight));
+                discoveryUpstreams.add(DiscoveryUpstreamConverter.syntheticUpstream(
+                        FAIL_TARGET_URL, HTTP_PROTOCOL, perEndpointWeight));
+                continue;
+            }
+            if (DiscoveryUpstreamConverter.hasLifecycleMetadata(backend.endpoints)) {
+                hasRichMetadata = true;
+            }
+            for (ResolvedEndpoint endpoint : backend.endpoints) {
+                upstreams.add(newDivideUpstream(endpoint.authority(), perEndpointWeight));
+                discoveryUpstreams.add(DiscoveryUpstreamConverter.toDiscoveryUpstream(
+                        endpoint, HTTP_PROTOCOL, perEndpointWeight));
             }
         }
-        return upstreams;
+        for (ResolvedEndpoint endpoint : nonRoutable) {
+            discoveryUpstreams.add(DiscoveryUpstreamConverter.toDiscoveryUpstream(endpoint, HTTP_PROTOCOL, 1));
+        }
+        return new BackendResolveResult(upstreams, hasRichMetadata ? discoveryUpstreams : null,
+                unresolvedCount, unresolvedReason);
+    }
+
+    private long computeWeightScale(final List<ResolvedBackend> backends) {
+        long scale = 1;
+        for (ResolvedBackend backend : backends) {
+            int count = backend.failTarget ? 1 : backend.endpoints.size();
+            if (count > 0) {
+                scale = Math.max(scale, divideRoundingUp(count, backend.declaredWeight));
+            }
+        }
+        return scale;
+    }
+
+    private DivideUpstream newDivideUpstream(final String url, final int weight) {
+        DivideUpstream upstream = new DivideUpstream();
+        upstream.setUpstreamUrl(url);
+        upstream.setWeight(weight);
+        upstream.setProtocol(HTTP_PROTOCOL);
+        upstream.setWarmup(0);
+        upstream.setStatus(true);
+        upstream.setUpstreamHost("");
+        // Constant timestamp keeps the handle json byte-identical for the unchanged-check.
+        upstream.setTimestamp(0L);
+        return upstream;
     }
 
     private long divideRoundingUp(final long dividend, final long divisor) {
         return (dividend + divisor - 1) / divisor;
     }
 
-    /** Resolve one backendRef into upstream URLs or the Gateway API reason of its failure. */
+    /** Resolve one backendRef into resolved endpoints or the Gateway API reason of its failure. */
     private BackendRefOutcome resolveBackendRef(final JsonObject backendRef, final String namespace,
                                                 final String routeName) {
         String serviceName = JsonFields.getString(backendRef, "name");
         if (Objects.isNull(serviceName)) {
-            return BackendRefOutcome.ok(List.of(), 0);
+            return BackendRefOutcome.ok(List.of(), List.of(), 0);
         }
         // An omitted weight defaults to 1
         int weight = backendRef.has("weight") && backendRef.get("weight").isJsonPrimitive()
                 ? backendRef.get("weight").getAsInt() : 1;
-        String backendNamespace = JsonFields.getString(backendRef, "namespace");
-        if (Objects.isNull(backendNamespace)) {
-            backendNamespace = namespace;
-        }
+        String backendNamespace = Objects.requireNonNullElse(JsonFields.getString(backendRef, "namespace"), namespace);
         if (!GatewayApiConstants.isServiceRef(backendRef)) {
             LOG.warn("HTTPRoute {}/{} backendRef to group '{}' kind '{}' is not supported, only core Service",
                     namespace, routeName, JsonFields.getString(backendRef, "group"),
                     JsonFields.getString(backendRef, "kind"));
-            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_INVALID_KIND, weight);
+            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_INVALID_KIND, weight, List.of());
         }
         if (!backendNamespace.equals(namespace)
                 && !ReferenceGrants.isGranted(referenceGrantLister, backendNamespace, namespace,
                 GatewayApiConstants.CORE_API_GROUP, GatewayApiConstants.SERVICE_KIND, serviceName)) {
             LOG.warn("HTTPRoute {}/{} backendRef to Service {}/{} is not permitted by a ReferenceGrant",
                     namespace, routeName, backendNamespace, serviceName);
-            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_REF_NOT_PERMITTED, weight);
+            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_REF_NOT_PERMITTED, weight, List.of());
         }
-        V1Endpoints v1Endpoints = endpointsLister.namespace(backendNamespace).get(serviceName);
-        if (Objects.isNull(v1Endpoints) || CollectionUtils.isEmpty(v1Endpoints.getSubsets())) {
-            LOG.warn("Cannot find endpoints for service {}/{}", backendNamespace, serviceName);
-            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight);
-        }
-        List<String> readyIps = new ArrayList<>();
-        Set<Long> endpointPorts = new LinkedHashSet<>();
-        Map<String, Long> endpointPortsByName = new HashMap<>();
-        for (V1EndpointSubset subset : v1Endpoints.getSubsets()) {
-            if (Objects.nonNull(subset.getPorts())) {
-                for (CoreV1EndpointPort endpointPort : subset.getPorts()) {
-                    if (Objects.nonNull(endpointPort.getPort())) {
-                        endpointPorts.add(endpointPort.getPort().longValue());
-                        if (Objects.nonNull(endpointPort.getName())) {
-                            endpointPortsByName.putIfAbsent(endpointPort.getName(), endpointPort.getPort().longValue());
-                        }
-                    }
-                }
-            }
-            if (CollectionUtils.isEmpty(subset.getAddresses())) {
-                continue;
-            }
-            for (V1EndpointAddress address : subset.getAddresses()) {
-                if (Objects.nonNull(address.getIp())) {
-                    readyIps.add(address.getIp());
-                }
-            }
-        }
-        // Endpoints existed but yielded no ready address → treat as unresolved
-        if (readyIps.isEmpty()) {
-            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight);
-        }
+        return resolveServiceEndpoints(backendRef, backendNamespace, serviceName, weight);
+    }
+
+    private BackendRefOutcome resolveServiceEndpoints(final JsonObject backendRef, final String backendNamespace,
+                                                      final String serviceName, final int weight) {
         V1Service service = serviceLister.namespace(backendNamespace).get(serviceName);
-        Long targetPort = resolveTargetPort(service, endpointPorts, endpointPortsByName,
-                JsonFields.getLong(backendRef, "port"), namespace, routeName, backendNamespace, serviceName);
-        if (Objects.isNull(targetPort)) {
-            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight);
+        ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(backendNamespace, serviceName, service);
+        if (snapshot.endpoints().isEmpty()) {
+            LOG.warn("Cannot find endpoints for service {}/{}", backendNamespace, serviceName);
+            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight, List.of());
+        }
+        Long portValue = JsonFields.getLong(backendRef, "port");
+        IngressBackendPort backendPort = Objects.nonNull(portValue)
+                ? IngressBackendPort.from(new V1ServiceBackendPort().number(portValue.intValue())) : null;
+        List<ResolvedEndpoint> matched = selectBackendEndpoints(snapshot, service, backendPort);
+        List<ResolvedEndpoint> routable = matched.stream().filter(ResolvedEndpoint::routable).toList();
+        List<ResolvedEndpoint> nonRoutable = matched.stream().filter(endpoint -> !endpoint.routable()).toList();
+        if (routable.isEmpty()) {
+            return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight, nonRoutable);
         }
         // Spec: weight 0 removes the backend from rotation.
         if (weight == 0) {
-            return BackendRefOutcome.ok(List.of(), 0);
+            return BackendRefOutcome.ok(List.of(), List.of(), 0);
         }
-        List<String> urls = new ArrayList<>();
-        for (String ip : readyIps) {
-            urls.add(ip + ":" + targetPort);
-        }
-        return BackendRefOutcome.ok(urls, weight);
+        return BackendRefOutcome.ok(routable, nonRoutable, weight);
     }
 
-    /**
-     * Map the backendRef port to the pod port via the Service spec (targetPort numeric or
-     * named, resolved against Endpoints); without a cached Service, fall back to a
-     * single-endpoint-port heuristic and report ambiguity as BackendNotFound.
-     */
-    private Long resolveTargetPort(final V1Service service, final Set<Long> endpointPorts,
-                                   final Map<String, Long> endpointPortsByName, final Long servicePort,
-                                   final String namespace, final String routeName,
-                                   final String backendNamespace, final String serviceName) {
-        List<V1ServicePort> servicePorts = Objects.isNull(service) || Objects.isNull(service.getSpec())
-                || Objects.isNull(service.getSpec().getPorts()) ? List.of() : service.getSpec().getPorts();
-        if (!servicePorts.isEmpty()) {
-            V1ServicePort selected = selectServicePort(servicePorts, servicePort);
-            if (Objects.isNull(selected)) {
-                LOG.warn("HTTPRoute {}/{} backendRef to Service {}/{}: no service port matches {}",
-                        namespace, routeName, backendNamespace, serviceName,
-                        Objects.isNull(servicePort) ? "the multiple ports of the service" : servicePort);
-                return null;
-            }
-            IntOrString targetPort = selected.getTargetPort();
-            if (Objects.nonNull(targetPort) && targetPort.isInteger()) {
-                return targetPort.getIntValue().longValue();
-            }
-            if (Objects.nonNull(targetPort)) {
-                Long resolved = endpointPortsByName.get(targetPort.getStrValue());
-                if (Objects.nonNull(resolved)) {
-                    return resolved;
-                }
-                LOG.warn("HTTPRoute {}/{} backendRef to Service {}/{}: named targetPort '{}' not found in endpoints",
-                        namespace, routeName, backendNamespace, serviceName, targetPort.getStrValue());
-                return null;
-            }
-            return Objects.isNull(selected.getPort()) ? null : selected.getPort().longValue();
+    private List<ResolvedEndpoint> selectBackendEndpoints(final ServiceEndpointSnapshot snapshot,
+                                                          final V1Service service,
+                                                          final IngressBackendPort backendPort) {
+        List<ResolvedEndpoint> matched = snapshot.selectForPort(service, backendPort,
+                ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        if (!matched.isEmpty() || Objects.nonNull(service)) {
+            return matched;
         }
-        if (endpointPorts.size() == 1) {
-            return endpointPorts.iterator().next();
-        }
-        if (Objects.nonNull(servicePort) && (endpointPorts.isEmpty() || endpointPorts.contains(servicePort))) {
-            return servicePort;
-        }
-        LOG.warn("HTTPRoute {}/{} backendRef to Service {}/{}: cannot map service port {} to an endpoint port {}",
-                namespace, routeName, backendNamespace, serviceName, servicePort, endpointPorts);
-        return null;
-    }
-
-    /** The Service port entry a backendRef port selects; required unless the Service has exactly one port. */
-    private V1ServicePort selectServicePort(final List<V1ServicePort> servicePorts, final Long servicePort) {
-        if (Objects.nonNull(servicePort)) {
-            for (V1ServicePort port : servicePorts) {
-                if (Objects.nonNull(port.getPort()) && port.getPort().longValue() == servicePort) {
-                    return port;
-                }
+        // Without a cached Service, fall back to a single-endpoint-port heuristic; ambiguity stays BackendNotFound.
+        Set<Integer> distinctPorts = new LinkedHashSet<>();
+        for (ResolvedEndpoint endpoint : snapshot.endpoints()) {
+            if (ServiceEndpointSnapshot.DEFAULT_PROTOCOL.equals(endpoint.protocol()) && endpoint.port() > 0) {
+                distinctPorts.add(endpoint.port());
             }
-            return null;
         }
-        return servicePorts.size() == 1 ? servicePorts.get(0) : null;
+        if (distinctPorts.size() == 1) {
+            return snapshot.selectForPort(null,
+                    IngressBackendPort.from(new V1ServiceBackendPort().number(distinctPorts.iterator().next())),
+                    ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        }
+        return List.of();
     }
 
     private void appendMatchConditions(final List<ConditionData> conditions, final JsonObject match) {
@@ -711,40 +717,49 @@ public class HttpRouteParser {
         return "RegularExpression".equals(matchType) ? OperatorEnum.REGEX.getAlias() : OperatorEnum.EQ.getAlias();
     }
 
-    /** One backendRef outcome: URLs with declared weight, or the failure reason. */
+    /** One backendRef outcome: resolved endpoints with declared weight, or the failure reason. */
     private static final class BackendRefOutcome {
 
-        private final List<String> urls;
+        private final List<ResolvedEndpoint> endpoints;
+
+        private final List<ResolvedEndpoint> nonRoutable;
 
         private final int declaredWeight;
 
         private final String unresolvedReason;
 
-        private BackendRefOutcome(final List<String> urls, final int declaredWeight, final String unresolvedReason) {
-            this.urls = urls;
+        private BackendRefOutcome(final List<ResolvedEndpoint> endpoints, final List<ResolvedEndpoint> nonRoutable,
+                                  final int declaredWeight, final String unresolvedReason) {
+            this.endpoints = endpoints;
+            this.nonRoutable = nonRoutable;
             this.declaredWeight = declaredWeight;
             this.unresolvedReason = unresolvedReason;
         }
 
-        static BackendRefOutcome ok(final List<String> urls, final int declaredWeight) {
-            return new BackendRefOutcome(urls, declaredWeight, null);
+        static BackendRefOutcome ok(final List<ResolvedEndpoint> endpoints, final List<ResolvedEndpoint> nonRoutable,
+                                    final int declaredWeight) {
+            return new BackendRefOutcome(endpoints, nonRoutable, declaredWeight, null);
         }
 
-        static BackendRefOutcome unresolved(final String reason, final int declaredWeight) {
-            return new BackendRefOutcome(List.of(), declaredWeight, reason);
+        static BackendRefOutcome unresolved(final String reason, final int declaredWeight,
+                                            final List<ResolvedEndpoint> nonRoutable) {
+            return new BackendRefOutcome(List.of(), nonRoutable, declaredWeight, reason);
         }
     }
 
-    /** One resolved backendRef: its declared weight and the pod addresses it fans out to. */
+    /** One resolved backendRef: its declared weight and the pod endpoints it fans out to. */
     private static final class ResolvedBackend {
 
         private final int declaredWeight;
 
-        private final List<String> urls;
+        private final List<ResolvedEndpoint> endpoints;
 
-        ResolvedBackend(final int declaredWeight, final List<String> urls) {
+        private final boolean failTarget;
+
+        ResolvedBackend(final int declaredWeight, final List<ResolvedEndpoint> endpoints, final boolean failTarget) {
             this.declaredWeight = declaredWeight;
-            this.urls = urls;
+            this.endpoints = endpoints;
+            this.failTarget = failTarget;
         }
     }
 
@@ -753,13 +768,18 @@ public class HttpRouteParser {
 
         private final List<DivideUpstream> upstreams;
 
+        private final List<DiscoveryUpstreamData> discoveryUpstreams;
+
         private final int unresolvedCount;
 
         private final String unresolvedReason;
 
-        BackendResolveResult(final List<DivideUpstream> upstreams, final int unresolvedCount,
+        BackendResolveResult(final List<DivideUpstream> upstreams,
+                             final List<DiscoveryUpstreamData> discoveryUpstreams,
+                             final int unresolvedCount,
                              final String unresolvedReason) {
             this.upstreams = upstreams;
+            this.discoveryUpstreams = discoveryUpstreams;
             this.unresolvedCount = unresolvedCount;
             this.unresolvedReason = unresolvedReason;
         }

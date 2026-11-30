@@ -87,6 +87,8 @@ public final class UpstreamInstanceIdentityTest {
         Assertions.assertNotEquals(oldPod.identity(), newPod.identity());
         Assertions.assertNotEquals(oldPod.buildSelectorKey(SELECTOR_ID), newPod.buildSelectorKey(SELECTOR_ID));
         Assertions.assertTrue(newPod.buildSelectorKey(SELECTOR_ID).endsWith("#pod-uid-new"));
+        Assertions.assertNotEquals(oldPod.toString(), newPod.toString());
+        Assertions.assertTrue(newPod.toString().contains("pod-uid-new"));
     }
 
     @Test

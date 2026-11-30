@@ -72,6 +72,17 @@ class UpstreamPropsTest {
     }
 
     @Test
+    void testInstanceIdDefaultsToNullAndTrimsBlanks() {
+        assertNull(UpstreamProps.parse(null).getInstanceId());
+        assertNull(UpstreamProps.parse("{\"warmup\":\"20\"}").getInstanceId());
+        assertNull(UpstreamProps.parse("{\"instanceId\":\"\"}").getInstanceId());
+        assertNull(UpstreamProps.parse("{\"instanceId\":\"   \"}").getInstanceId());
+        assertNull(UpstreamProps.parse("{\"instanceId\":null}").getInstanceId());
+        assertEquals("pod-uid-1", UpstreamProps.parse("{\"instanceId\":\"pod-uid-1\"}").getInstanceId());
+        assertEquals("pod-uid-2", UpstreamProps.parse("{\"instanceId\":\"  pod-uid-2  \"}").getInstanceId());
+    }
+
+    @Test
     void testToMapReturnsCopyOfAllProps() {
         final UpstreamProps props = UpstreamProps.parse("{\"warmup\":\"20\",\"az\":\"az1\"}");
         final Map<String, String> map = props.toMap();

@@ -160,6 +160,48 @@ public class WebSocketUpstreamDataHandlerTest {
     }
 
     /**
+     * InstanceId must propagate into WebSocket upstream identities and isolate reused IP addresses.
+     */
+    @Test
+    public void instanceIdPropagatesAndIsolatesReusedAddress() {
+        DiscoveryUpstreamData oldPod = DiscoveryUpstreamData.builder()
+                .protocol("ws://")
+                .url("10.0.0.1:8080")
+                .status(0)
+                .weight(10)
+                .props("{\"instanceId\":\"ws-uid-1\",\"healthCheckEnabled\":false}")
+                .dateCreated(new Timestamp(System.currentTimeMillis()))
+                .build();
+        DiscoveryUpstreamData sibling = DiscoveryUpstreamData.builder()
+                .protocol("ws://")
+                .url("10.0.0.2:8080")
+                .status(0)
+                .weight(10)
+                .props("{\"instanceId\":\"ws-uid-2\",\"healthCheckEnabled\":false}")
+                .dateCreated(new Timestamp(System.currentTimeMillis()))
+                .build();
+        when(discoverySyncData.getUpstreamDataList()).thenReturn(List.of(oldPod, sibling));
+        webSocketUpstreamDataHandler.handlerDiscoveryUpstreamData(discoverySyncData);
+
+        DiscoveryUpstreamData replacementPod = DiscoveryUpstreamData.builder()
+                .protocol("ws://")
+                .url("10.0.0.1:8080")
+                .status(0)
+                .weight(10)
+                .props("{\"instanceId\":\"ws-uid-3\",\"healthCheckEnabled\":false}")
+                .dateCreated(new Timestamp(System.currentTimeMillis()))
+                .build();
+        when(discoverySyncData.getUpstreamDataList()).thenReturn(List.of(replacementPod, sibling));
+        webSocketUpstreamDataHandler.handlerDiscoveryUpstreamData(discoverySyncData);
+
+        List<Upstream> current = UpstreamCacheManager.getInstance().findUpstreamListBySelectorId("handler");
+        assertEquals(2, current.size());
+        assertTrue(current.stream().anyMatch(u -> "10.0.0.1:8080".equals(u.getUrl()) && "ws-uid-3".equals(u.getInstanceId())));
+        assertTrue(current.stream().anyMatch(u -> "10.0.0.2:8080".equals(u.getUrl()) && "ws-uid-2".equals(u.getInstanceId())));
+        assertFalse(current.stream().anyMatch(u -> "ws-uid-1".equals(u.getInstanceId())));
+    }
+
+    /**
      * Remove discovery upstream data test.
      */
     @Test

@@ -23,19 +23,23 @@ import io.kubernetes.client.extended.controller.DefaultController;
 import io.kubernetes.client.extended.controller.reconciler.Request;
 import io.kubernetes.client.extended.workqueue.DefaultRateLimitingQueue;
 import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
+import io.kubernetes.client.informer.ResourceEventHandler;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.SharedInformerFactory;
 import io.kubernetes.client.informer.cache.Cache;
 import io.kubernetes.client.openapi.ApiClient;
+import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1Namespace;
 import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.util.generic.GenericKubernetesApi;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
 import org.apache.shenyu.k8s.cache.K8sCacheReadiness;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.k8s.reconciler.GatewayReconciler;
 import org.apache.shenyu.k8s.reconciler.HTTPRouteReconciler;
+import org.apache.shenyu.k8s.reconciler.HttpRouteEndpointSliceHandler;
 import org.apache.shenyu.k8s.reconciler.HttpRouteNamespaceHandler;
 import org.apache.shenyu.k8s.repository.ShenyuCacheRepository;
 import org.junit.jupiter.api.Assertions;
@@ -108,7 +112,8 @@ public final class GatewayApiControllerConfigurationTest {
     public void testHttpRouteFactoryRegistersTypedNamespaceInformer() {
         ApiClient apiClient = new ApiClient();
         try (MockedConstruction<SharedInformerFactory> factories = mockConstruction(SharedInformerFactory.class)) {
-            SharedInformerFactory factory = configuration.httpRouteSharedInformerFactory(apiClient);
+            SharedInformerFactory factory = configuration.httpRouteSharedInformerFactory(
+                    apiClient, KubernetesDiscoveryMode.ENDPOINTS);
 
             Assertions.assertSame(factories.constructed().get(0), factory);
             verify(factory).sharedIndexInformerFor(any(GenericKubernetesApi.class), eq(V1Namespace.class), eq(60_000L));
@@ -116,6 +121,26 @@ public final class GatewayApiControllerConfigurationTest {
             verify(factory).sharedIndexInformerFor(any(GenericKubernetesApi.class), eq(V1Service.class), eq(60_000L));
             verify(factory).sharedIndexInformerFor(any(GenericKubernetesApi.class), eq(V1Endpoints.class), eq(60_000L));
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testHttpRouteFactoryRegistersEndpointSliceInformerInEndpointSliceMode() {
+        ApiClient apiClient = new ApiClient();
+        try (MockedConstruction<SharedInformerFactory> factories = mockConstruction(SharedInformerFactory.class)) {
+            SharedInformerFactory factory = configuration.httpRouteSharedInformerFactory(
+                    apiClient, KubernetesDiscoveryMode.ENDPOINTSLICE);
+
+            Assertions.assertSame(factories.constructed().get(0), factory);
+            verify(factory).sharedIndexInformerFor(any(GenericKubernetesApi.class), eq(V1EndpointSlice.class), eq(60_000L));
+        }
+        SharedIndexInformer<V1EndpointSlice> sliceInformer = informer();
+        when(httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class)).thenReturn(sliceInformer);
+        RateLimitingQueue<Request> queue = mock(RateLimitingQueue.class);
+        ResourceEventHandler<?> handler = configuration.httpRouteEndpointsHandler(
+                httpRouteFactory, queue, KubernetesDiscoveryMode.ENDPOINTSLICE);
+        Assertions.assertInstanceOf(HttpRouteEndpointSliceHandler.class, handler);
+        verify(sliceInformer).addEventHandler(any());
     }
 
     @Test

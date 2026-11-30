@@ -17,6 +17,7 @@
 
 package org.apache.shenyu.k8s.common;
 
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
@@ -31,6 +32,8 @@ public class IngressConfiguration {
 
     private final List<MetaData> metaDataList;
 
+    private final List<DiscoveryUpstreamData> discoveryUpstreams;
+
     /**
      * constructor.
      * @param selectorData selectorData
@@ -38,9 +41,25 @@ public class IngressConfiguration {
      * @param metaDataList metaData
      */
     public IngressConfiguration(final SelectorData selectorData, final List<RuleData> ruleDataList, final List<MetaData> metaDataList) {
+        this(selectorData, ruleDataList, metaDataList, null);
+    }
+
+    /**
+     * Constructor carrying explicit discovery upstream entries (including readiness, draining, and instance identity).
+     *
+     * @param selectorData selectorData
+     * @param ruleDataList ruleData
+     * @param metaDataList metaData
+     * @param discoveryUpstreams optional explicit discovery upstream entries
+     */
+    public IngressConfiguration(final SelectorData selectorData,
+                                final List<RuleData> ruleDataList,
+                                final List<MetaData> metaDataList,
+                                final List<DiscoveryUpstreamData> discoveryUpstreams) {
         this.selectorData = selectorData;
         this.ruleDataList = ruleDataList;
         this.metaDataList = metaDataList;
+        this.discoveryUpstreams = discoveryUpstreams;
     }
 
     /**
@@ -65,5 +84,14 @@ public class IngressConfiguration {
      */
     public List<MetaData> getMetaDataList() {
         return metaDataList;
+    }
+
+    /**
+     * Get explicit discovery upstreams carrying lifecycle metadata, or {@code null} when derived from selector handle.
+     *
+     * @return discovery upstreams, or {@code null}
+     */
+    public List<DiscoveryUpstreamData> getDiscoveryUpstreams() {
+        return discoveryUpstreams;
     }
 }

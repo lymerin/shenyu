@@ -351,6 +351,32 @@ public class DivideUpstreamDataHandlerTest {
         assertFalse(breaker.isBlocking(retiredKey));
     }
 
+    @Test
+    public void testInstanceIdPropagatesAndIsolatesReusedAddress() {
+        publish(List.of(
+                instance("10.0.0.1:8080", "{\"instanceId\":\"pod-uid-1\",\"healthCheckEnabled\":false}"),
+                instance("10.0.0.2:8080", "{\"instanceId\":\"pod-uid-2\",\"healthCheckEnabled\":false}")));
+        UpstreamCacheManager manager = UpstreamCacheManager.getInstance();
+        Upstream sibling = manager.findUpstreamListBySelectorId("handler").stream()
+                .filter(u -> "10.0.0.2:8080".equals(u.getUrl()))
+                .findFirst().orElseThrow();
+        assertEquals("pod-uid-2", sibling.getInstanceId());
+        sibling.getSucceeded().set(9);
+
+        publish(List.of(
+                instance("10.0.0.1:8080", "{\"instanceId\":\"pod-uid-3\",\"healthCheckEnabled\":false}"),
+                instance("10.0.0.2:8080", "{\"instanceId\":\"pod-uid-2\",\"healthCheckEnabled\":false}")));
+        List<Upstream> updated = manager.findUpstreamListBySelectorId("handler");
+        assertEquals(2, updated.size());
+        assertTrue(updated.stream().anyMatch(u -> "10.0.0.1:8080".equals(u.getUrl()) && "pod-uid-3".equals(u.getInstanceId())));
+        assertFalse(updated.stream().anyMatch(u -> "pod-uid-1".equals(u.getInstanceId())));
+        Upstream preservedSibling = updated.stream()
+                .filter(u -> "10.0.0.2:8080".equals(u.getUrl()))
+                .findFirst().orElseThrow();
+        assertSame(sibling, preservedSibling);
+        assertEquals(9, preservedSibling.getSucceeded().get());
+    }
+
     private DiscoveryUpstreamData instance(final String url, final String props) {
         return DiscoveryUpstreamData.builder().protocol("http://").url(url).status(0).props(props).build();
     }

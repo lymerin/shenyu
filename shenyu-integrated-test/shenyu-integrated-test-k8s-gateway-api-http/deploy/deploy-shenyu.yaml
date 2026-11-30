@@ -94,14 +94,22 @@ metadata:
   name: shenyu-gateway-api-controller
 rules:
 # Services are watched to map a backendRef's Service port to its targetPort
-# (including named targetPorts); Endpoints (sharing name/namespace with the
-# backed Service) are watched to resolve backendRefs.
+# (including named targetPorts); EndpointSlices (or legacy Endpoints in fallback mode)
+# are watched to resolve backendRefs.
 - apiGroups:
   - ""
   resources:
   - services
   - endpoints
   - namespaces
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
   verbs:
   - get
   - list

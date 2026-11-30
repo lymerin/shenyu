@@ -41,10 +41,13 @@ import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.stream.Collectors;
 
 /**
@@ -59,6 +62,10 @@ public class ShenyuCacheRepository {
 
     private static final Logger LOG = LoggerFactory.getLogger(ShenyuCacheRepository.class);
 
+    private static final String INSTANCE_ID_PROP = "instanceId";
+
+    private static final int SELECTOR_LOCK_STRIPES = 64;
+
     private final CommonPluginDataSubscriber subscriber;
 
     private final CommonDiscoveryUpstreamDataSubscriber discoveryUpstreamDataSubscriber;
@@ -66,6 +73,10 @@ public class ShenyuCacheRepository {
     private final MetaDataSubscriber metaDataSubscriber;
 
     private final MetaDataCacheSubscriber metaDataCacheSubscriber;
+
+    private final ConcurrentMap<String, List<AppliedUpstreamState>> lastAppliedUpstreams = new ConcurrentHashMap<>();
+
+    private final Object[] selectorLocks = createSelectorLocks();
 
     /**
      * Shenyu Cache Repository Constructor.
@@ -126,55 +137,91 @@ public class ShenyuCacheRepository {
      * @param selectorData SelectorData
      */
     public void saveOrUpdateSelectorData(final SelectorData selectorData) {
-        List<DiscoveryUpstreamData> upstreamDataList = new ArrayList<>(convert(selectorData.getPluginName(), selectorData.getHandle()));
-        Set<String> newKeys = upstreamDataList.stream().map(ShenyuCacheRepository::upstreamKey).collect(Collectors.toSet());
-        List<Upstream> cachedUpstreams = UpstreamCacheManager.getInstance().findUpstreamListBySelectorId(selectorData.getId());
-        Set<String> cachedKeys = CollectionUtils.isEmpty(cachedUpstreams) ? Collections.emptySet()
-                : cachedUpstreams.stream().map(ShenyuCacheRepository::upstreamKey).collect(Collectors.toSet());
-        if (CollectionUtils.isNotEmpty(cachedUpstreams)) {
-            for (Upstream cached : cachedUpstreams) {
-                if (!newKeys.contains(upstreamKey(cached))) {
-                    upstreamDataList.add(buildOfflineUpstreamData(cached.getUrl(), cached.getProtocol()));
-                }
-            }
-        }
-        boolean upstreamsChanged = !cachedKeys.equals(newKeys);
-        SelectorData cachedSelector = findSelectorData(selectorData.getPluginName(), selectorData.getId());
-        boolean selectorChanged = !selectorData.equals(cachedSelector);
-        if (!selectorChanged && !upstreamsChanged) {
-            return;
-        }
-        DiscoverySyncData discoverySyncData = new DiscoverySyncData();
-        discoverySyncData.setSelectorName(selectorData.getName());
-        discoverySyncData.setSelectorId(selectorData.getId());
-        discoverySyncData.setPluginName(selectorData.getPluginName());
-        discoverySyncData.setUpstreamDataList(upstreamDataList);
-        saveOrUpdateDiscoveryUpstreamData(discoverySyncData);
-        if (upstreamsChanged) {
-            LOG.info("Resolved {} upstream(s) for selector {}", newKeys.size(), selectorData.getId());
-        }
-        if (selectorChanged) {
-            subscriber.onSelectorSubscribe(selectorData);
-            LOG.info("Published divide selector {} for HTTPRoute coordinates {}", selectorData.getId(), selectorData.getName());
-        }
+        saveOrUpdateSelectorData(selectorData, null);
     }
 
     /**
-     * Upstream identity key, matching {@link UpstreamCacheManager}'s merge key: protocol and
-     * URL together. Comparing URL alone would leave a stale entry routable when the protocol
-     * of an address changes (http:// → https://), since neither submit nor the offline loop
-     * would evict the old-protocol entry.
+     * Save or update SelectorData with optional explicit {@link DiscoveryUpstreamData} entries
+     * carrying readiness, draining, and instance identity metadata. Compares against the last
+     * applied discovery snapshot (independent of routing/health eligibility) so unchanged
+     * draining, not-ready, or unhealthy entries do not trigger spurious churn.
+     *
+     * @param selectorData SelectorData
+     * @param explicitUpstreams explicit discovery upstreams, or {@code null} to derive from selector handle
      */
-    private static String upstreamKey(final String protocol, final String url) {
-        return Objects.requireNonNullElse(protocol, "") + "_" + Objects.requireNonNullElse(url, "");
+    public void saveOrUpdateSelectorData(final SelectorData selectorData,
+                                         final List<DiscoveryUpstreamData> explicitUpstreams) {
+        synchronized (selectorLock(selectorData.getId())) {
+            List<DiscoveryUpstreamData> baseUpstreams = Objects.nonNull(explicitUpstreams)
+                    ? new ArrayList<>(explicitUpstreams)
+                    : new ArrayList<>(convert(selectorData.getPluginName(), selectorData.getHandle()));
+            List<AppliedUpstreamState> newApplied = baseUpstreams.stream()
+                    .map(AppliedUpstreamState::from)
+                    .toList();
+            List<AppliedUpstreamState> previousApplied = lastAppliedUpstreams.get(selectorData.getId());
+            List<Upstream> cachedHealthy = UpstreamCacheManager.getInstance().findUpstreamListBySelectorId(selectorData.getId());
+
+            boolean upstreamsChanged = hasUpstreamsChanged(newApplied, previousApplied, cachedHealthy);
+            SelectorData cachedSelector = findSelectorData(selectorData.getPluginName(), selectorData.getId());
+            boolean selectorChanged = !selectorData.equals(cachedSelector);
+            if (!selectorChanged && !upstreamsChanged) {
+                return;
+            }
+            // Submit the authoritative snapshot without synthetic offline tombstones so
+            // UpstreamCacheManager.removeStaleUpstreams removes vanished identities cleanly.
+            DiscoverySyncData discoverySyncData = new DiscoverySyncData();
+            discoverySyncData.setSelectorName(selectorData.getName());
+            discoverySyncData.setSelectorId(selectorData.getId());
+            discoverySyncData.setPluginName(selectorData.getPluginName());
+            discoverySyncData.setUpstreamDataList(baseUpstreams);
+            saveOrUpdateDiscoveryUpstreamData(discoverySyncData);
+            lastAppliedUpstreams.put(selectorData.getId(), newApplied);
+            if (upstreamsChanged) {
+                LOG.info("Resolved {} upstream(s) for selector {}", newApplied.size(), selectorData.getId());
+            }
+            if (selectorChanged) {
+                subscriber.onSelectorSubscribe(selectorData);
+                LOG.info("Published divide selector {} for HTTPRoute coordinates {}", selectorData.getId(), selectorData.getName());
+            }
+        }
     }
 
-    private static String upstreamKey(final DiscoveryUpstreamData upstreamData) {
-        return upstreamKey(upstreamData.getProtocol(), upstreamData.getUrl());
+    private boolean hasUpstreamsChanged(final List<AppliedUpstreamState> newApplied,
+                                        final List<AppliedUpstreamState> previousApplied,
+                                        final List<Upstream> cachedHealthy) {
+        if (Objects.nonNull(previousApplied)) {
+            return !previousApplied.equals(newApplied);
+        }
+        Set<String> newKeys = newApplied.stream().map(AppliedUpstreamState::identityKey).collect(Collectors.toSet());
+        Set<String> cachedKeys = CollectionUtils.isEmpty(cachedHealthy) ? Collections.emptySet()
+                : cachedHealthy.stream().map(ShenyuCacheRepository::upstreamKey).collect(Collectors.toSet());
+        return !cachedKeys.equals(newKeys);
+    }
+
+    private Object selectorLock(final String selectorId) {
+        int hash = Objects.isNull(selectorId) ? 0 : selectorId.hashCode();
+        return selectorLocks[Math.floorMod(hash, SELECTOR_LOCK_STRIPES)];
+    }
+
+    private static Object[] createSelectorLocks() {
+        Object[] locks = new Object[SELECTOR_LOCK_STRIPES];
+        for (int i = 0; i < SELECTOR_LOCK_STRIPES; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    /**
+     * Upstream identity key, matching {@link UpstreamCacheManager}'s merge key: protocol, URL,
+     * and optional instanceId together.
+     */
+    private static String upstreamKey(final String protocol, final String url, final String instanceId) {
+        String base = Objects.requireNonNullElse(protocol, "") + "_" + Objects.requireNonNullElse(url, "");
+        return Objects.nonNull(instanceId) ? base + "#" + instanceId : base;
     }
 
     private static String upstreamKey(final Upstream upstream) {
-        return upstreamKey(upstream.getProtocol(), upstream.getUrl());
+        return upstreamKey(upstream.getProtocol(), upstream.getUrl(), upstream.getInstanceId());
     }
 
     /**
@@ -192,16 +239,6 @@ public class ShenyuCacheRepository {
         return selectors.stream()
                 .filter(selector -> selector.getId().equals(selectorId))
                 .findFirst().orElse(null);
-    }
-
-    private DiscoveryUpstreamData buildOfflineUpstreamData(final String url, final String protocol) {
-        DiscoveryUpstreamData upstreamData = new DiscoveryUpstreamData();
-        upstreamData.setUrl(url);
-        upstreamData.setProtocol(protocol);
-        // status 1 marks the entry offline, which is how submit evicts it from the cache
-        upstreamData.setStatus(1);
-        upstreamData.setDateUpdated(new Timestamp(System.currentTimeMillis()));
-        return upstreamData;
     }
 
     private List<DiscoveryUpstreamData> convert(final String pluginName, final String handle) {
@@ -241,7 +278,12 @@ public class ShenyuCacheRepository {
      * @param selectorId selector id
      */
     public void deleteSelectorData(final String pluginName, final String selectorId) {
-        subscriber.unSelectorSubscribe(SelectorData.builder().pluginName(pluginName).id(selectorId).build());
+        synchronized (selectorLock(selectorId)) {
+            if (Objects.nonNull(selectorId)) {
+                lastAppliedUpstreams.remove(selectorId);
+            }
+            subscriber.unSelectorSubscribe(SelectorData.builder().pluginName(pluginName).id(selectorId).build());
+        }
     }
 
     /**
@@ -323,5 +365,33 @@ public class ShenyuCacheRepository {
     public void deleteMetaData(final MetaData metaData) {
         metaDataSubscriber.unSubscribe(metaData);
         metaDataCacheSubscriber.unSubscribe(metaData);
+    }
+
+    private record AppliedUpstreamState(String protocol,
+                                        String url,
+                                        int weight,
+                                        int status,
+                                        String props,
+                                        String instanceId) {
+
+        private static AppliedUpstreamState from(final DiscoveryUpstreamData data) {
+            String instanceId = extractInstanceId(data.getProps());
+            int weight = Objects.nonNull(data.getWeight()) ? data.getWeight() : 0;
+            int status = Objects.nonNull(data.getStatus()) ? data.getStatus() : 0;
+            return new AppliedUpstreamState(data.getProtocol(), data.getUrl(), weight, status, data.getProps(), instanceId);
+        }
+
+        private String identityKey() {
+            return upstreamKey(protocol, url, instanceId);
+        }
+
+        private static String extractInstanceId(final String propsJson) {
+            if (Objects.isNull(propsJson) || propsJson.isBlank()) {
+                return null;
+            }
+            Map<String, Object> parsed = GsonUtils.getInstance().toObjectMap(propsJson);
+            Object raw = Objects.nonNull(parsed) ? parsed.get(INSTANCE_ID_PROP) : null;
+            return Objects.nonNull(raw) && !raw.toString().isBlank() ? raw.toString().trim() : null;
+        }
     }
 }

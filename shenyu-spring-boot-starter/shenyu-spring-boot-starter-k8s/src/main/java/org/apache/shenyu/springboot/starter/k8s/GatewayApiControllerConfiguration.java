@@ -27,10 +27,13 @@ import io.kubernetes.client.extended.controller.reconciler.Reconciler;
 import io.kubernetes.client.extended.workqueue.DefaultRateLimitingQueue;
 import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
 import io.kubernetes.client.extended.workqueue.WorkQueue;
+import io.kubernetes.client.informer.ResourceEventHandler;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.SharedInformerFactory;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiClient;
+import io.kubernetes.client.openapi.models.V1EndpointSlice;
+import io.kubernetes.client.openapi.models.V1EndpointSliceList;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1EndpointsList;
 import io.kubernetes.client.openapi.models.V1Namespace;
@@ -47,10 +50,16 @@ import org.apache.shenyu.k8s.cache.K8sCacheReadiness;
 import org.apache.shenyu.k8s.common.GatewayApiConstants;
 import org.apache.shenyu.k8s.common.GatewayApiCrdVersions;
 import org.apache.shenyu.k8s.common.GatewayApiCrdVerifier;
+import org.apache.shenyu.k8s.discovery.EndpointSliceDiscovery;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoverySupport;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.k8s.reconciler.GatewayClassReconciler;
 import org.apache.shenyu.k8s.reconciler.GatewayReconciler;
 import org.apache.shenyu.k8s.reconciler.HTTPRouteReconciler;
+import org.apache.shenyu.k8s.reconciler.HttpRouteEndpointSliceHandler;
 import org.apache.shenyu.k8s.reconciler.HttpRouteEndpointsHandler;
 import org.apache.shenyu.k8s.reconciler.HttpRouteNamespaceHandler;
 import org.apache.shenyu.k8s.reconciler.HttpRouteServiceHandler;
@@ -94,6 +103,20 @@ public class GatewayApiControllerConfiguration {
     private static final int DEFAULT_SERVER_PORT = 9195;
 
     /**
+     * Resolve backend discovery mode ({@code AUTO | ENDPOINTSLICE | ENDPOINTS}) once at startup.
+     *
+     * @param apiClient the Kubernetes API client
+     * @param environment Spring environment
+     * @return concrete discovery mode ({@code ENDPOINTSLICE} or {@code ENDPOINTS})
+     */
+    @Bean("k8s-discovery-mode")
+    public KubernetesDiscoveryMode k8sDiscoveryMode(final ApiClient apiClient, final Environment environment) {
+        KubernetesDiscoveryMode configured = KubernetesDiscoveryMode.parse(
+                environment.getProperty(KubernetesDiscoverySupport.DISCOVERY_MODE_PROPERTY));
+        return KubernetesDiscoverySupport.resolveMode(apiClient, configured);
+    }
+
+    /**
      * One factory per resource type: DynamicKubernetesObject class keys collide in a shared factory.
      *
      * @param apiClient the Kubernetes API client
@@ -125,12 +148,17 @@ public class GatewayApiControllerConfiguration {
 
     /**
      * HTTPRoute and core resource informers; Services map backendRef ports and Namespace labels control attachment.
+     * Registers either {@code discovery.k8s.io/v1} EndpointSlices or legacy {@code core/v1} Endpoints according to
+     * the resolved discovery mode.
      *
      * @param apiClient the Kubernetes API client
-     * @return the HTTPRoute, Service, Endpoints and Namespace SharedInformerFactory
+     * @param discoveryMode resolved backend discovery mode
+     * @return the HTTPRoute, Service, EndpointSlice/Endpoints and Namespace SharedInformerFactory
      */
     @Bean("httproute-shared-informer-factory")
-    public SharedInformerFactory httpRouteSharedInformerFactory(final ApiClient apiClient) {
+    public SharedInformerFactory httpRouteSharedInformerFactory(
+            final ApiClient apiClient,
+            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode) {
         SharedInformerFactory factory = new SharedInformerFactory(apiClient);
         DynamicKubernetesApi httpRouteApi = new DynamicKubernetesApi(
                 GatewayApiConstants.GATEWAY_API_GROUP,
@@ -143,9 +171,16 @@ public class GatewayApiControllerConfiguration {
                 V1ServiceList.class, "", "v1", "services", apiClient);
         factory.sharedIndexInformerFor(serviceApi, V1Service.class, RESYNC_PERIOD_MILLIS);
 
-        GenericKubernetesApi<V1Endpoints, V1EndpointsList> endpointsApi = new GenericKubernetesApi<>(V1Endpoints.class,
-                V1EndpointsList.class, "", "v1", "endpoints", apiClient);
-        factory.sharedIndexInformerFor(endpointsApi, V1Endpoints.class, RESYNC_PERIOD_MILLIS);
+        if (discoveryMode == KubernetesDiscoveryMode.ENDPOINTSLICE) {
+            GenericKubernetesApi<V1EndpointSlice, V1EndpointSliceList> endpointSliceApi = new GenericKubernetesApi<>(
+                    V1EndpointSlice.class, V1EndpointSliceList.class,
+                    "discovery.k8s.io", "v1", "endpointslices", apiClient);
+            factory.sharedIndexInformerFor(endpointSliceApi, V1EndpointSlice.class, RESYNC_PERIOD_MILLIS);
+        } else {
+            GenericKubernetesApi<V1Endpoints, V1EndpointsList> endpointsApi = new GenericKubernetesApi<>(V1Endpoints.class,
+                    V1EndpointsList.class, "", "v1", "endpoints", apiClient);
+            factory.sharedIndexInformerFor(endpointsApi, V1Endpoints.class, RESYNC_PERIOD_MILLIS);
+        }
 
         GenericKubernetesApi<V1Namespace, V1NamespaceList> namespaceApi = new GenericKubernetesApi<>(V1Namespace.class,
                 V1NamespaceList.class, "", "v1", "namespaces", apiClient);
@@ -189,7 +224,7 @@ public class GatewayApiControllerConfiguration {
     }
 
     @Bean("httproute-controller-manager")
-    @DependsOn({"httpRouteEndpointsHandler", "httpRouteServiceHandler", "httpRouteNamespaceHandler"})
+    @DependsOn({"httpRouteEndpointDiscovery", "httpRouteEndpointsHandler", "httpRouteServiceHandler", "httpRouteNamespaceHandler"})
     public ControllerManager httpRouteControllerManager(
             @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory,
             @Qualifier("httproute-controller") final Controller httpRouteController) {
@@ -305,25 +340,64 @@ public class GatewayApiControllerConfiguration {
                 .withWorkQueue(httpRouteWorkQueue);
         builder = builder.watch(q -> ControllerBuilder.controllerWatchBuilder(DynamicKubernetesObject.class, q)
                 .build());
+        SharedIndexInformer<?> discoveryInformer =
+                httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
+        if (Objects.isNull(discoveryInformer)) {
+            discoveryInformer = httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
+        }
+        if (Objects.nonNull(discoveryInformer)) {
+            builder.withReadyFunc(discoveryInformer::hasSynced);
+        }
         builder.withWorkerCount(2);
         return builder.withReconciler(httpRouteReconciler).withName("httpRouteController").build();
     }
 
     /**
-     * Enqueues routes whose backend Service Endpoints changed; a manager dependency so indexers register first.
+     * Unified backend discovery over EndpointSlices or legacy Endpoints; a manager dependency so the
+     * {@code byServiceName} secondary index registers before informers start.
      *
-     * @param httpRouteFactory the HTTPRoute, Service, Endpoints and Namespace SharedInformerFactory
-     * @param httpRouteWorkQueue the HTTPRoute controller work queue
-     * @return the registered Endpoints event handler
+     * @param httpRouteFactory the HTTPRoute and core resource SharedInformerFactory
+     * @param discoveryMode resolved backend discovery mode
+     * @return service endpoint discovery
      */
-    @Bean
-    public HttpRouteEndpointsHandler httpRouteEndpointsHandler(
+    @Bean("httpRouteEndpointDiscovery")
+    public ServiceEndpointDiscovery httpRouteEndpointDiscovery(
             @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory,
-            @Qualifier("httproute-work-queue") final RateLimitingQueue<Request> httpRouteWorkQueue) {
+            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode) {
+        if (discoveryMode == KubernetesDiscoveryMode.ENDPOINTSLICE) {
+            SharedIndexInformer<V1EndpointSlice> sliceInformer =
+                    httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
+            return new EndpointSliceDiscovery(sliceInformer);
+        }
         SharedIndexInformer<V1Endpoints> endpointsInformer =
                 httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
+        return new LegacyEndpointsDiscovery(endpointsInformer);
+    }
+
+    /**
+     * Enqueues routes whose backend Service EndpointSlices or Endpoints changed; a manager dependency so indexers register first.
+     *
+     * @param httpRouteFactory the HTTPRoute, Service, EndpointSlice/Endpoints and Namespace SharedInformerFactory
+     * @param httpRouteWorkQueue the HTTPRoute controller work queue
+     * @param discoveryMode resolved backend discovery mode
+     * @return the registered EndpointSlice or Endpoints event handler
+     */
+    @Bean("httpRouteEndpointsHandler")
+    public ResourceEventHandler<?> httpRouteEndpointsHandler(
+            @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory,
+            @Qualifier("httproute-work-queue") final RateLimitingQueue<Request> httpRouteWorkQueue,
+            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode) {
         SharedIndexInformer<DynamicKubernetesObject> httpRouteInformer =
                 httpRouteFactory.getExistingSharedIndexInformer(DynamicKubernetesObject.class);
+        if (discoveryMode == KubernetesDiscoveryMode.ENDPOINTSLICE) {
+            SharedIndexInformer<V1EndpointSlice> sliceInformer =
+                    httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
+            HttpRouteEndpointSliceHandler handler = new HttpRouteEndpointSliceHandler(httpRouteInformer, httpRouteWorkQueue);
+            sliceInformer.addEventHandler(handler);
+            return handler;
+        }
+        SharedIndexInformer<V1Endpoints> endpointsInformer =
+                httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
         HttpRouteEndpointsHandler handler = new HttpRouteEndpointsHandler(httpRouteInformer, httpRouteWorkQueue);
         endpointsInformer.addEventHandler(handler);
         return handler;
@@ -432,17 +506,15 @@ public class GatewayApiControllerConfiguration {
     @Bean
     public HttpRouteParser httpRouteParser(
             @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory,
-            @Qualifier("referencegrant-shared-informer-factory") final SharedInformerFactory referenceGrantFactory) {
+            @Qualifier("referencegrant-shared-informer-factory") final SharedInformerFactory referenceGrantFactory,
+            @Qualifier("httpRouteEndpointDiscovery") final ServiceEndpointDiscovery endpointDiscovery) {
         SharedIndexInformer<V1Service> serviceInformer =
                 httpRouteFactory.getExistingSharedIndexInformer(V1Service.class);
-        SharedIndexInformer<V1Endpoints> endpointsInformer =
-                httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
         SharedIndexInformer<DynamicKubernetesObject> referenceGrantInformer =
                 referenceGrantFactory.getExistingSharedIndexInformer(DynamicKubernetesObject.class);
         Lister<V1Service> serviceLister = new Lister<>(serviceInformer.getIndexer());
-        Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsInformer.getIndexer());
         Lister<DynamicKubernetesObject> referenceGrantLister = new Lister<>(referenceGrantInformer.getIndexer());
-        return new HttpRouteParser(endpointsLister, serviceLister, referenceGrantLister);
+        return new HttpRouteParser(endpointDiscovery, serviceLister, referenceGrantLister);
     }
 
     @Bean
@@ -486,7 +558,12 @@ public class GatewayApiControllerConfiguration {
         informers.add(gatewayFactory.getExistingSharedIndexInformer(DynamicKubernetesObject.class));
         informers.add(httpRouteFactory.getExistingSharedIndexInformer(DynamicKubernetesObject.class));
         informers.add(httpRouteFactory.getExistingSharedIndexInformer(V1Service.class));
-        informers.add(httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class));
+        SharedIndexInformer<?> discoveryInformer =
+                httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
+        if (Objects.isNull(discoveryInformer)) {
+            discoveryInformer = httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
+        }
+        informers.add(discoveryInformer);
         informers.add(httpRouteFactory.getExistingSharedIndexInformer(V1Namespace.class));
         informers.add(referenceGrantFactory.getExistingSharedIndexInformer(DynamicKubernetesObject.class));
         if (informers.stream().anyMatch(Objects::isNull)) {
