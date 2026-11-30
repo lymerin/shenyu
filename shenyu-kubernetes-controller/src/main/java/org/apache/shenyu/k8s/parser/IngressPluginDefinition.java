@@ -25,6 +25,7 @@ import io.kubernetes.client.openapi.models.V1Ingress;
 import io.kubernetes.client.openapi.models.V1Service;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 
 import java.util.Collections;
 import java.util.List;
@@ -77,6 +78,21 @@ public interface IngressPluginDefinition {
     }
 
     /**
+     * Metadata paths owned by this ingress definition, receiving unified endpoint discovery.
+     *
+     * @param ingress ingress
+     * @param serviceLister service lister
+     * @param endpointDiscovery unified endpoint discovery
+     * @param endpointsLister legacy endpoints lister (may be {@code null} in EndpointSlice mode)
+     * @return metadata paths owned by this ingress
+     */
+    default List<String> metadataPaths(final V1Ingress ingress, final Lister<V1Service> serviceLister,
+                                       final ServiceEndpointDiscovery endpointDiscovery,
+                                       final Lister<V1Endpoints> endpointsLister) {
+        return metadataPaths(ingress, serviceLister, endpointsLister);
+    }
+
+    /**
      * Build plugin data for this ingress.
      *
      * @param ingress ingress
@@ -85,6 +101,21 @@ public interface IngressPluginDefinition {
      * @return plugin data
      */
     PluginData pluginData(V1Ingress ingress, Request request, Lister<V1Endpoints> endpointsLister);
+
+    /**
+     * Build plugin data for this ingress, receiving unified endpoint discovery.
+     *
+     * @param ingress ingress
+     * @param request reconcile request
+     * @param endpointDiscovery unified endpoint discovery
+     * @param endpointsLister legacy endpoints lister (may be {@code null} in EndpointSlice mode)
+     * @return plugin data
+     */
+    default PluginData pluginData(final V1Ingress ingress, final Request request,
+                                  final ServiceEndpointDiscovery endpointDiscovery,
+                                  final Lister<V1Endpoints> endpointsLister) {
+        return pluginData(ingress, request, endpointsLister);
+    }
 
     /**
      * Parse ingress config for this plugin.
@@ -96,4 +127,21 @@ public interface IngressPluginDefinition {
      * @return memory config
      */
     ShenyuMemoryConfig parse(V1Ingress ingress, CoreV1Api coreV1Api, Lister<V1Service> serviceLister, Lister<V1Endpoints> endpointsLister);
+
+    /**
+     * Parse ingress config for this plugin, receiving unified endpoint discovery.
+     *
+     * @param ingress ingress
+     * @param coreV1Api core v1 api
+     * @param serviceLister service lister
+     * @param endpointDiscovery unified endpoint discovery
+     * @param endpointsLister legacy endpoints lister (may be {@code null} in EndpointSlice mode)
+     * @return memory config
+     */
+    default ShenyuMemoryConfig parse(final V1Ingress ingress, final CoreV1Api coreV1Api,
+                                     final Lister<V1Service> serviceLister,
+                                     final ServiceEndpointDiscovery endpointDiscovery,
+                                     final Lister<V1Endpoints> endpointsLister) {
+        return parse(ingress, coreV1Api, serviceLister, endpointsLister);
+    }
 }

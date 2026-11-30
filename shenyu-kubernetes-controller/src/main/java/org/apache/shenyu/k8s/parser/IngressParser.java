@@ -28,6 +28,9 @@ import io.kubernetes.client.openapi.models.V1Service;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.shenyu.k8s.common.IngressConstants;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointLegacyLister;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -48,6 +51,8 @@ public class IngressParser implements K8sResourceListParser<V1Ingress> {
     private final Lister<V1Service> serviceLister;
 
     private final Lister<V1Endpoints> endpointsLister;
+
+    private final ServiceEndpointDiscovery endpointDiscovery;
 
     private final List<IngressPluginDefinition> pluginDefinitions;
 
@@ -70,8 +75,41 @@ public class IngressParser implements K8sResourceListParser<V1Ingress> {
      */
     public IngressParser(final SharedIndexInformer<V1Service> serviceInformer, final SharedIndexInformer<V1Endpoints> endpointsInformer,
                          final List<IngressPluginDefinition> pluginDefinitions) {
-        this.serviceLister = new Lister<>(serviceInformer.getIndexer());
-        this.endpointsLister = new Lister<>(endpointsInformer.getIndexer());
+        this(serviceInformer, new LegacyEndpointsDiscovery(endpointsInformer),
+                Objects.nonNull(endpointsInformer.getIndexer()) ? new Lister<>(endpointsInformer.getIndexer()) : null,
+                pluginDefinitions);
+    }
+
+    /**
+     * IngressParser Constructor using unified {@link ServiceEndpointDiscovery}.
+     *
+     * @param serviceInformer service informer
+     * @param endpointDiscovery unified endpoint discovery
+     * @param pluginDefinitions external plugin definitions
+     */
+    public IngressParser(final SharedIndexInformer<V1Service> serviceInformer,
+                         final ServiceEndpointDiscovery endpointDiscovery,
+                         final List<IngressPluginDefinition> pluginDefinitions) {
+        this(serviceInformer, endpointDiscovery, null, pluginDefinitions);
+    }
+
+    /**
+     * IngressParser Constructor with explicit unified discovery and optional legacy endpoints lister.
+     *
+     * @param serviceInformer service informer
+     * @param endpointDiscovery unified endpoint discovery
+     * @param endpointsLister optional legacy endpoints lister (null in EndpointSlice mode)
+     * @param pluginDefinitions external plugin definitions
+     */
+    public IngressParser(final SharedIndexInformer<V1Service> serviceInformer,
+                         final ServiceEndpointDiscovery endpointDiscovery,
+                         final Lister<V1Endpoints> endpointsLister,
+                         final List<IngressPluginDefinition> pluginDefinitions) {
+        this.serviceLister = Objects.nonNull(serviceInformer) && Objects.nonNull(serviceInformer.getIndexer())
+                ? new Lister<>(serviceInformer.getIndexer()) : null;
+        this.endpointDiscovery = Objects.requireNonNull(endpointDiscovery, "endpointDiscovery must not be null");
+        this.endpointsLister = Objects.nonNull(endpointsLister)
+                ? endpointsLister : new ServiceEndpointLegacyLister(this.endpointDiscovery, this.serviceLister);
         this.pluginDefinitions = Objects.isNull(pluginDefinitions) ? Collections.emptyList() : new ArrayList<>(pluginDefinitions);
     }
 
@@ -96,21 +134,22 @@ public class IngressParser implements K8sResourceListParser<V1Ingress> {
             contextPathParse(ingress, shenyuMemoryConfigList, coreV1Api);
         }
         if (pluginDefinition.isPresent()) {
-            shenyuMemoryConfigList.add(pluginDefinition.get().parse(ingress, coreV1Api, serviceLister, endpointsLister));
+            shenyuMemoryConfigList.add(pluginDefinition.get().parse(
+                    ingress, coreV1Api, serviceLister, endpointDiscovery, endpointsLister));
         } else if (dubboEnabled) {
-            DubboIngressParser dubboIngressParser = new DubboIngressParser(serviceLister, endpointsLister);
+            DubboIngressParser dubboIngressParser = new DubboIngressParser(serviceLister, endpointDiscovery);
             shenyuMemoryConfigList.add(dubboIngressParser.parse(ingress, coreV1Api));
         } else if (webSocketEnabled) {
-            WebSocketParser webSocketParser = new WebSocketParser(serviceLister, endpointsLister);
+            WebSocketParser webSocketParser = new WebSocketParser(serviceLister, endpointDiscovery);
             shenyuMemoryConfigList.add(webSocketParser.parse(ingress, coreV1Api));
         } else if (grpcEnabled) {
-            GrpcParser grpcParser = new GrpcParser(serviceLister, endpointsLister);
+            GrpcParser grpcParser = new GrpcParser(serviceLister, endpointDiscovery);
             shenyuMemoryConfigList.add(grpcParser.parse(ingress, coreV1Api));
         } else if (sofaEnabled) {
             SofaParser sofaParser = new SofaParser(serviceLister, endpointsLister);
             shenyuMemoryConfigList.add(sofaParser.parse(ingress, coreV1Api));
         } else {
-            DivideIngressParser divideIngressParser = new DivideIngressParser(serviceLister, endpointsLister);
+            DivideIngressParser divideIngressParser = new DivideIngressParser(serviceLister, endpointDiscovery);
             shenyuMemoryConfigList.add(divideIngressParser.parse(ingress, coreV1Api));
         }
         return shenyuMemoryConfigList;
@@ -134,7 +173,7 @@ public class IngressParser implements K8sResourceListParser<V1Ingress> {
      * @return metadata paths owned by the definition
      */
     public List<String> findMetadataPaths(final IngressPluginDefinition definition, final V1Ingress ingress) {
-        return definition.metadataPaths(ingress, serviceLister, endpointsLister);
+        return definition.metadataPaths(ingress, serviceLister, endpointDiscovery, endpointsLister);
     }
 
     private boolean getBooleanAnnotation(final V1Ingress ingress, final String annotationKey) {
@@ -163,5 +202,23 @@ public class IngressParser implements K8sResourceListParser<V1Ingress> {
      */
     public Lister<V1Endpoints> getEndpointsLister() {
         return endpointsLister;
+    }
+
+    /**
+     * Get the unified {@link ServiceEndpointDiscovery}.
+     *
+     * @return endpoint discovery
+     */
+    public ServiceEndpointDiscovery getEndpointDiscovery() {
+        return endpointDiscovery;
+    }
+
+    /**
+     * Get the {@link V1Service} lister.
+     *
+     * @return service lister, or {@code null} when unavailable
+     */
+    public Lister<V1Service> getServiceLister() {
+        return serviceLister;
     }
 }

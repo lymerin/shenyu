@@ -22,8 +22,11 @@ import io.kubernetes.client.extended.controller.ControllerManager;
 import io.kubernetes.client.extended.controller.DefaultController;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.SharedInformerFactory;
+import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1Ingress;
+import io.kubernetes.client.openapi.models.V1Service;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
 import org.apache.shenyu.k8s.reconciler.EndpointsReconciler;
 import org.apache.shenyu.k8s.reconciler.IngressReconciler;
 import org.junit.jupiter.api.Test;
@@ -89,7 +92,8 @@ public final class IngressControllerConfigurationTest {
         properties.setResyncPeriod(Duration.ofSeconds(30));
 
         Controller ingressController = configuration.ingressController(sharedInformerFactory, mock(IngressReconciler.class), properties);
-        Controller endpointsController = configuration.endpointsController(sharedInformerFactory, mock(EndpointsReconciler.class), properties);
+        Controller endpointsController = configuration.endpointsController(
+                sharedInformerFactory, mock(EndpointsReconciler.class), properties, KubernetesDiscoveryMode.ENDPOINTS);
 
         assertThat(ingressController, instanceOf(DefaultController.class));
         assertThat(endpointsController, instanceOf(DefaultController.class));
@@ -97,6 +101,27 @@ public final class IngressControllerConfigurationTest {
         assertThat(((DefaultController) endpointsController).getWorkerCount(), is(4));
         verify(ingressInformer).addEventHandlerWithResyncPeriod(any(), eq(30_000L));
         verify(endpointsInformer).addEventHandlerWithResyncPeriod(any(), eq(30_000L));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testEndpointsControllerAttachesEndpointSliceAndServiceHandlers() {
+        SharedInformerFactory sharedInformerFactory = mock(SharedInformerFactory.class);
+        SharedIndexInformer<V1EndpointSlice> sliceInformer = mock(SharedIndexInformer.class);
+        SharedIndexInformer<V1Service> serviceInformer = mock(SharedIndexInformer.class);
+        when(sharedInformerFactory.getExistingSharedIndexInformer(V1EndpointSlice.class)).thenReturn(sliceInformer);
+        when(sharedInformerFactory.getExistingSharedIndexInformer(V1Service.class)).thenReturn(serviceInformer);
+        ShenyuKubernetesControllerProperties properties = new ShenyuKubernetesControllerProperties();
+        properties.setWorkerCount(3);
+        properties.setResyncPeriod(Duration.ofSeconds(45));
+
+        Controller endpointsController = configuration.endpointsController(
+                sharedInformerFactory, mock(EndpointsReconciler.class), properties, KubernetesDiscoveryMode.ENDPOINTSLICE);
+
+        assertThat(endpointsController, instanceOf(DefaultController.class));
+        assertThat(((DefaultController) endpointsController).getWorkerCount(), is(3));
+        verify(sliceInformer).addEventHandlerWithResyncPeriod(any(), eq(45_000L));
+        verify(serviceInformer).addEventHandlerWithResyncPeriod(any(), eq(45_000L));
     }
 
     @Test

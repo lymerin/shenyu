@@ -24,9 +24,6 @@ import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiClient;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
-import io.kubernetes.client.openapi.models.CoreV1EndpointPort;
-import io.kubernetes.client.openapi.models.V1EndpointAddress;
-import io.kubernetes.client.openapi.models.V1EndpointSubset;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1HTTPIngressPath;
 import io.kubernetes.client.openapi.models.V1Ingress;
@@ -34,11 +31,13 @@ import io.kubernetes.client.openapi.models.V1IngressBuilder;
 import io.kubernetes.client.openapi.models.V1IngressRule;
 import io.kubernetes.client.openapi.models.V1IngressServiceBackend;
 import io.kubernetes.client.openapi.models.V1Secret;
+import io.kubernetes.client.openapi.models.V1Service;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.tuple.Pair;
 import org.apache.shenyu.common.config.ssl.ShenyuSniAsyncMapping;
 import org.apache.shenyu.common.config.ssl.SslCrtAndKeyStream;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
@@ -49,7 +48,6 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.PluginRoleEnum;
 import org.apache.shenyu.common.exception.ShenyuException;
 import org.apache.shenyu.common.utils.GsonUtils;
-import org.apache.shenyu.common.utils.JsonUtils;
 import org.apache.shenyu.k8s.cache.IngressCache;
 import org.apache.shenyu.k8s.cache.IngressSecretCache;
 import org.apache.shenyu.k8s.cache.IngressSelectorCache;
@@ -60,6 +58,11 @@ import org.apache.shenyu.k8s.common.IngressConstants;
 import org.apache.shenyu.k8s.common.IngressUtils;
 import org.apache.shenyu.k8s.common.ServiceIngressRelation;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.DiscoveryUpstreamConverter;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ResolvedEndpoint;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointSnapshot;
 import org.apache.shenyu.k8s.parser.IngressPluginDefinition;
 import org.apache.shenyu.k8s.parser.IngressParser;
 import org.apache.shenyu.k8s.parser.EndpointsUnavailableException;
@@ -89,6 +92,12 @@ import static org.apache.shenyu.common.utils.IpUtils.replaceZookeeperHost;
 public class IngressReconciler implements Reconciler {
 
     private static final Logger LOG = LoggerFactory.getLogger(IngressReconciler.class);
+
+    private static final int DEFAULT_WEIGHT = 100;
+
+    private static final String HTTP_PROTOCOL = "http://";
+
+    private static final String WS_PROTOCOL = "ws://";
 
     // ingressName serviceName selectorData ruleData
     private static Pair<Pair<String, String>, IngressConfiguration> globalDefaultBackend;
@@ -213,7 +222,8 @@ public class IngressReconciler implements Reconciler {
     private void enablePluginsBasedOnAnnotations(final V1Ingress ingress, final Map<String, String> annotations, final Request request) {
         Optional<IngressPluginDefinition> pluginDefinition = ingressParser.findPluginDefinition(ingress);
         if (pluginDefinition.isPresent()) {
-            PluginData pluginData = pluginDefinition.get().pluginData(ingress, request, ingressParser.getEndpointsLister());
+            PluginData pluginData = pluginDefinition.get().pluginData(
+                    ingress, request, ingressParser.getEndpointDiscovery(), ingressParser.getEndpointsLister());
             if (Objects.nonNull(pluginData)) {
                 shenyuCacheRepository.saveOrUpdatePluginData(pluginData);
             }
@@ -330,27 +340,15 @@ public class IngressReconciler implements Reconciler {
         if (isCompleteHost(zookeeperK8sIpUrl)) {
             zookeeperUrl = annotations.get(IngressConstants.ZOOKEEPER_REGISTER_ADDRESS);
         } else {
-            Lister<V1Endpoints> endpointsLister = ingressParser.getEndpointsLister();
-            LOG.info("endpointsLister:{}", JsonUtils.toJson(endpointsLister));
-            Lister<V1Endpoints> namespace = endpointsLister.namespace(request.getNamespace());
-            LOG.info("namespace:{}", JsonUtils.toJson(namespace));
-            V1Endpoints v1Endpoints = namespace.get(zookeeperK8sIpUrl);
-            if (Objects.isNull(v1Endpoints)) {
-                LOG.info("Cannot find endpoints for zookeeper service {} in namespace {}", zookeeperK8sIpUrl, request.getNamespace());
-            } else {
-                List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
-                if (Objects.isNull(subsets) || CollectionUtils.isEmpty(subsets)) {
-                    LOG.info("Endpoints do not have subsets");
+            ServiceEndpointDiscovery discovery = resolveEndpointDiscovery();
+            if (Objects.nonNull(discovery)) {
+                V1Service service = findService(request.getNamespace(), zookeeperK8sIpUrl);
+                ServiceEndpointSnapshot snapshot = discovery.resolve(request.getNamespace(), zookeeperK8sIpUrl, service);
+                List<ResolvedEndpoint> routable = snapshot.routableEndpoints();
+                if (routable.isEmpty()) {
+                    LOG.info("Cannot find endpoints for zookeeper service {} in namespace {}", zookeeperK8sIpUrl, request.getNamespace());
                 } else {
-                    for (V1EndpointSubset subset : subsets) {
-                        List<V1EndpointAddress> addresses = subset.getAddresses();
-                        if (Objects.isNull(addresses) || addresses.isEmpty()) {
-                            continue;
-                        }
-                        for (V1EndpointAddress address : addresses) {
-                            zookeeperUrl = address.getIp();
-                        }
-                    }
+                    zookeeperUrl = routable.get(routable.size() - 1).normalizedAddress();
                 }
             }
         }
@@ -510,7 +508,7 @@ public class IngressReconciler implements Reconciler {
     private void processSelectorData(final IngressConfiguration routeConfig, final SelectorData selectorData, final V1Ingress v1Ingress, final String pluginName) {
         selectorData.setId(IngressSelectorCache.getInstance().generateSelectorId());
         selectorData.setSort(100);
-        shenyuCacheRepository.saveOrUpdateSelectorData(selectorData);
+        saveSelectorData(selectorData, routeConfig.getDiscoveryUpstreams());
 
         List<RuleData> ruleDataList = routeConfig.getRuleDataList();
 
@@ -524,6 +522,14 @@ public class IngressReconciler implements Reconciler {
                 pluginName,
                 selectorData.getId()
         );
+    }
+
+    private void saveSelectorData(final SelectorData selectorData, final List<DiscoveryUpstreamData> discoveryUpstreams) {
+        if (Objects.nonNull(discoveryUpstreams)) {
+            shenyuCacheRepository.saveOrUpdateSelectorData(selectorData, discoveryUpstreams);
+        } else {
+            shenyuCacheRepository.saveOrUpdateSelectorData(selectorData);
+        }
     }
 
     private void processRuleDataList(final List<RuleData> ruleDataList, final SelectorData selectorData) {
@@ -554,7 +560,7 @@ public class IngressReconciler implements Reconciler {
                     // Add a default backend
                     IngressConfiguration ingressConfiguration = configurationPair.getRight();
                     SelectorData selectorData = ingressConfiguration.getSelectorData();
-                    shenyuCacheRepository.saveOrUpdateSelectorData(selectorData);
+                    saveSelectorData(selectorData, ingressConfiguration.getDiscoveryUpstreams());
                     ingressConfiguration.getRuleDataList().forEach(shenyuCacheRepository::saveOrUpdateRuleData);
                     ingressConfiguration.getMetaDataList().forEach(shenyuCacheRepository::saveOrUpdateMetaData);
                     globalDefaultBackend = configurationPair;
@@ -611,79 +617,121 @@ public class IngressReconciler implements Reconciler {
         if (serviceList.isEmpty()) {
             return;
         }
-        String namespace = Objects.requireNonNull(v1Ingress.getMetadata()).getNamespace();
-        String ingressName = v1Ingress.getMetadata().getName();
-        Lister<V1Endpoints> endpointsLister = ingressParser.getEndpointsLister();
-        for (Map.Entry<String, IngressBackendPort> service : serviceList.entrySet()) {
-            String serviceName = service.getKey();
-            V1Endpoints v1Endpoints = endpointsLister.namespace(namespace).get(serviceName);
-            if (Objects.isNull(v1Endpoints)) {
-                LOG.info("Cannot find endpoints for service {}/{} when updating upstream", namespace, serviceName);
-                continue;
-            }
-            List<Pair<V1EndpointAddress, String>> addresses = endpointAddresses(v1Endpoints, service.getValue());
-            if (CollectionUtils.isEmpty(addresses)) {
-                continue;
-            }
-            String handle;
-            if (PluginEnum.WEB_SOCKET.getName().equals(pluginName)) {
-                handle = buildWebSocketUpstreamHandle(addresses);
-            } else {
-                handle = buildDivideUpstreamHandle(addresses, v1Ingress.getMetadata().getAnnotations());
-            }
-            List<String> selectorIdList = IngressSelectorCache.getInstance().get(namespace, ingressName, pluginName);
-            if (CollectionUtils.isEmpty(selectorIdList)) {
-                continue;
-            }
-            List<SelectorData> totalSelectors = shenyuCacheRepository.findSelectorDataList(pluginName);
-            if (CollectionUtils.isEmpty(totalSelectors)) {
-                continue;
-            }
-            for (SelectorData selectorData : totalSelectors) {
-                if (selectorIdList.contains(selectorData.getId())) {
-                    SelectorData newSelectorData = SelectorData.builder()
-                            .id(selectorData.getId())
-                            .pluginId(selectorData.getPluginId())
-                            .pluginName(selectorData.getPluginName())
-                            .name(selectorData.getName())
-                            .matchMode(selectorData.getMatchMode())
-                            .type(selectorData.getType())
-                            .sort(selectorData.getSort())
-                            .enabled(selectorData.getEnabled())
-                            .logged(selectorData.getLogged())
-                            .continued(selectorData.getContinued())
-                            .handle(handle)
-                            .conditionList(selectorData.getConditionList())
-                            .matchRestful(selectorData.getMatchRestful()).build();
-                    shenyuCacheRepository.saveOrUpdateSelectorData(newSelectorData);
-                    LOG.info("Updated upstream handle for selector {} of plugin {} from endpoints {}/{}",
-                            selectorData.getId(), pluginName, namespace, serviceName);
-                }
-            }
+        ServiceEndpointDiscovery discovery = resolveEndpointDiscovery();
+        if (Objects.isNull(discovery)) {
+            return;
+        }
+        for (Map.Entry<String, IngressBackendPort> serviceEntry : serviceList.entrySet()) {
+            updateIngressServiceUpstreams(v1Ingress, pluginName, discovery, serviceEntry);
         }
     }
 
-    private String buildWebSocketUpstreamHandle(final List<Pair<V1EndpointAddress, String>> addresses) {
+    private void updateIngressServiceUpstreams(final V1Ingress v1Ingress, final String pluginName,
+                                               final ServiceEndpointDiscovery discovery,
+                                               final Map.Entry<String, IngressBackendPort> serviceEntry) {
+        String namespace = Objects.requireNonNull(v1Ingress.getMetadata()).getNamespace();
+        String ingressName = v1Ingress.getMetadata().getName();
+        List<ResolvedEndpoint> matched = selectServiceEndpoints(discovery, namespace, serviceEntry);
+        if (matched.isEmpty()) {
+            return;
+        }
+        List<String> selectorIdList = IngressSelectorCache.getInstance().get(namespace, ingressName, pluginName);
+        List<SelectorData> totalSelectors = shenyuCacheRepository.findSelectorDataList(pluginName);
+        if (CollectionUtils.isEmpty(selectorIdList) || CollectionUtils.isEmpty(totalSelectors)) {
+            return;
+        }
+        applyUpdatedEndpoints(totalSelectors, selectorIdList, matched, pluginName, v1Ingress.getMetadata().getAnnotations());
+    }
+
+    private List<ResolvedEndpoint> selectServiceEndpoints(final ServiceEndpointDiscovery discovery,
+                                                          final String namespace,
+                                                          final Map.Entry<String, IngressBackendPort> serviceEntry) {
+        V1Service service = findService(namespace, serviceEntry.getKey());
+        ServiceEndpointSnapshot snapshot = discovery.resolve(namespace, serviceEntry.getKey(), service);
+        List<ResolvedEndpoint> matched = snapshot.selectForPort(service, serviceEntry.getValue(),
+                ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        if (matched.isEmpty() && Objects.isNull(service)) {
+            matched = snapshot.selectForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        }
+        return matched;
+    }
+
+    private void applyUpdatedEndpoints(final List<SelectorData> totalSelectors,
+                                       final List<String> selectorIdList,
+                                       final List<ResolvedEndpoint> matched,
+                                       final String pluginName,
+                                       final Map<String, String> annotations) {
+        boolean isWebSocket = PluginEnum.WEB_SOCKET.getName().equals(pluginName);
+        String handle = isWebSocket ? buildWebSocketUpstreamHandle(matched)
+                : buildDivideUpstreamHandle(matched, annotations);
+        List<DiscoveryUpstreamData> discoveryUpstreams = isWebSocket ? null
+                : buildDivideDiscoveryUpstreams(matched, annotations);
+        for (SelectorData selectorData : totalSelectors) {
+            if (!selectorIdList.contains(selectorData.getId())) {
+                continue;
+            }
+            SelectorData newSelectorData = SelectorData.builder()
+                    .id(selectorData.getId())
+                    .pluginId(selectorData.getPluginId())
+                    .pluginName(selectorData.getPluginName())
+                    .name(selectorData.getName())
+                    .matchMode(selectorData.getMatchMode())
+                    .type(selectorData.getType())
+                    .sort(selectorData.getSort())
+                    .enabled(selectorData.getEnabled())
+                    .logged(selectorData.getLogged())
+                    .continued(selectorData.getContinued())
+                    .handle(handle)
+                    .conditionList(selectorData.getConditionList())
+                    .matchRestful(selectorData.getMatchRestful()).build();
+            saveSelectorData(newSelectorData, discoveryUpstreams);
+        }
+    }
+
+    private ServiceEndpointDiscovery resolveEndpointDiscovery() {
+        ServiceEndpointDiscovery discovery = ingressParser.getEndpointDiscovery();
+        if (Objects.nonNull(discovery)) {
+            return discovery;
+        }
+        Lister<V1Endpoints> lister = ingressParser.getEndpointsLister();
+        return Objects.nonNull(lister) ? new LegacyEndpointsDiscovery(lister) : null;
+    }
+
+    private V1Service findService(final String namespace, final String serviceName) {
+        Lister<V1Service> serviceLister = ingressParser.getServiceLister();
+        Lister<V1Service> nsLister = Objects.nonNull(serviceLister) ? serviceLister.namespace(namespace) : null;
+        return Objects.nonNull(nsLister) ? nsLister.get(serviceName) : null;
+    }
+
+    private String buildWebSocketUpstreamHandle(final List<ResolvedEndpoint> endpoints) {
         List<WebSocketUpstream> res = new ArrayList<>();
-        addresses.forEach(pair -> res.add(WebSocketUpstream.builder()
-                .upstreamUrl(pair.getLeft().getIp() + ":" + pair.getRight())
-                .weight(100)
-                .protocol("ws://")
-                .warmup(0)
-                .status(true)
-                .host("")
-                .build()));
+        for (ResolvedEndpoint endpoint : endpoints) {
+            if (!endpoint.routable()) {
+                continue;
+            }
+            res.add(WebSocketUpstream.builder()
+                    .upstreamUrl(endpoint.authority())
+                    .weight(DEFAULT_WEIGHT)
+                    .protocol(WS_PROTOCOL)
+                    .warmup(0)
+                    .status(true)
+                    .host("")
+                    .build());
+        }
         return GsonUtils.getInstance().toJson(res);
     }
 
-    private String buildDivideUpstreamHandle(final List<Pair<V1EndpointAddress, String>> addresses, final Map<String, String> annotations) {
+    private String buildDivideUpstreamHandle(final List<ResolvedEndpoint> endpoints, final Map<String, String> annotations) {
         List<DivideUpstream> res = new ArrayList<>();
-        for (int i = 0; i < addresses.size(); i++) {
-            Pair<V1EndpointAddress, String> pair = addresses.get(i);
+        int index = 0;
+        for (ResolvedEndpoint endpoint : endpoints) {
+            if (!endpoint.routable()) {
+                continue;
+            }
             DivideUpstream upstream = new DivideUpstream();
-            upstream.setUpstreamUrl(pair.getLeft().getIp() + ":" + pair.getRight());
-            upstream.setWeight(100);
-            upstream.setProtocol(IngressUtils.getUpstreamProtocol(annotations, i, "http://"));
+            upstream.setUpstreamUrl(endpoint.authority());
+            upstream.setWeight(DEFAULT_WEIGHT);
+            upstream.setProtocol(IngressUtils.getUpstreamProtocol(annotations, index++, HTTP_PROTOCOL));
             upstream.setWarmup(0);
             upstream.setStatus(true);
             upstream.setUpstreamHost("");
@@ -692,34 +740,21 @@ public class IngressReconciler implements Reconciler {
         return GsonUtils.getInstance().toJson(res);
     }
 
-    private List<Pair<V1EndpointAddress, String>> endpointAddresses(final V1Endpoints v1Endpoints, final IngressBackendPort backendPort) {
-        List<Pair<V1EndpointAddress, String>> res = new ArrayList<>();
-        List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
-        if (CollectionUtils.isNotEmpty(subsets)) {
-            for (V1EndpointSubset subset : subsets) {
-                List<CoreV1EndpointPort> ports = subset.getPorts();
-                List<V1EndpointAddress> addresses = subset.getAddresses();
-                if (CollectionUtils.isEmpty(ports) || CollectionUtils.isEmpty(addresses)) {
-                    continue;
-                }
-                CoreV1EndpointPort endpointPort = IngressBackendPort.selectEndpointPort(ports, backendPort);
-                if (Objects.isNull(endpointPort)) {
-                    continue;
-                }
-                String port = endpointPort.getPort() > 0
-                        ? String.valueOf(endpointPort.getPort())
-                        : endpointPort.getName();
-                if (Objects.isNull(port)) {
-                    continue;
-                }
-                for (V1EndpointAddress address : addresses) {
-                    if (Objects.nonNull(address.getIp())) {
-                        res.add(Pair.of(address, port));
-                    }
-                }
-            }
+    private List<DiscoveryUpstreamData> buildDivideDiscoveryUpstreams(final List<ResolvedEndpoint> endpoints,
+                                                                      final Map<String, String> annotations) {
+        if (!DiscoveryUpstreamConverter.hasLifecycleMetadata(endpoints)) {
+            return null;
         }
-        return res;
+        List<DiscoveryUpstreamData> discoveryUpstreams = new ArrayList<>(endpoints.size());
+        int routableIndex = 0;
+        for (ResolvedEndpoint endpoint : endpoints) {
+            String protocol = IngressUtils.getUpstreamProtocol(annotations, routableIndex, HTTP_PROTOCOL);
+            if (endpoint.routable()) {
+                routableIndex++;
+            }
+            discoveryUpstreams.add(DiscoveryUpstreamConverter.toDiscoveryUpstream(endpoint, protocol, DEFAULT_WEIGHT));
+        }
+        return discoveryUpstreams;
     }
 
     /**

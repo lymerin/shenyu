@@ -23,13 +23,11 @@ import io.kubernetes.client.extended.controller.reconciler.Result;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiClient;
-import io.kubernetes.client.openapi.models.CoreV1EndpointPort;
-import io.kubernetes.client.openapi.models.V1EndpointAddress;
-import io.kubernetes.client.openapi.models.V1EndpointSubset;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1Ingress;
+import io.kubernetes.client.openapi.models.V1Service;
 import org.apache.commons.collections4.CollectionUtils;
-import org.apache.commons.lang3.tuple.Pair;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.selector.DivideUpstream;
 import org.apache.shenyu.common.dto.convert.selector.WebSocketUpstream;
@@ -37,9 +35,14 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.k8s.cache.IngressSelectorCache;
 import org.apache.shenyu.k8s.cache.ServiceIngressCache;
-import org.apache.shenyu.k8s.common.IngressUtils;
 import org.apache.shenyu.k8s.common.IngressBackendPort;
+import org.apache.shenyu.k8s.common.IngressUtils;
 import org.apache.shenyu.k8s.common.ServiceIngressRelation;
+import org.apache.shenyu.k8s.discovery.DiscoveryUpstreamConverter;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ResolvedEndpoint;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointSnapshot;
 import org.apache.shenyu.k8s.repository.ShenyuCacheRepository;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,21 +51,30 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
 /**
- * The Reconciler of Endpoints.
+ * The Reconciler of Endpoints and EndpointSlices for Ingress selectors.
  */
 public class EndpointsReconciler implements Reconciler {
 
     private static final Logger LOG = LoggerFactory.getLogger(EndpointsReconciler.class);
 
+    private static final int DEFAULT_WEIGHT = 100;
+
+    private static final String HTTP_PROTOCOL = "http://";
+
+    private static final String WS_PROTOCOL = "ws://";
+
     private static final Set<String> ENDPOINT_UPSTREAM_PLUGINS = new HashSet<>(Arrays.asList(PluginEnum.DIVIDE.getName(), PluginEnum.WEB_SOCKET.getName()));
 
     private final Lister<V1Ingress> ingressLister;
 
-    private final Lister<V1Endpoints> endpointsLister;
+    private final Lister<V1Service> serviceLister;
+
+    private final ServiceEndpointDiscovery endpointDiscovery;
 
     private final ShenyuCacheRepository shenyuCacheRepository;
 
@@ -80,8 +92,28 @@ public class EndpointsReconciler implements Reconciler {
                                final SharedIndexInformer<V1Endpoints> endpointsInformer,
                                final ShenyuCacheRepository shenyuCacheRepository,
                                final ApiClient apiClient) {
+        this(ingressInformer, null, new LegacyEndpointsDiscovery(new Lister<>(endpointsInformer.getIndexer())),
+                shenyuCacheRepository, apiClient);
+    }
+
+    /**
+     * EndpointsReconciler Constructor using unified {@link ServiceEndpointDiscovery}.
+     *
+     * @param ingressInformer       ingressInformer
+     * @param serviceInformer       serviceInformer (optional)
+     * @param endpointDiscovery     unified endpoint discovery
+     * @param shenyuCacheRepository shenyuCacheRepository
+     * @param apiClient             apiClient
+     */
+    public EndpointsReconciler(final SharedIndexInformer<V1Ingress> ingressInformer,
+                               final SharedIndexInformer<V1Service> serviceInformer,
+                               final ServiceEndpointDiscovery endpointDiscovery,
+                               final ShenyuCacheRepository shenyuCacheRepository,
+                               final ApiClient apiClient) {
         this.ingressLister = new Lister<>(ingressInformer.getIndexer());
-        this.endpointsLister = new Lister<>(endpointsInformer.getIndexer());
+        this.serviceLister = Objects.nonNull(serviceInformer) && Objects.nonNull(serviceInformer.getIndexer())
+                ? new Lister<>(serviceInformer.getIndexer()) : null;
+        this.endpointDiscovery = Objects.requireNonNull(endpointDiscovery, "endpointDiscovery must not be null");
         this.shenyuCacheRepository = shenyuCacheRepository;
         this.apiClient = apiClient;
     }
@@ -94,27 +126,35 @@ public class EndpointsReconciler implements Reconciler {
      */
     @Override
     public Result reconcile(final Request request) {
-        List<ServiceIngressRelation> ingressList = ServiceIngressCache.getInstance().getIngressName(request.getNamespace(), request.getName());
+        if (!endpointDiscovery.hasSynced()) {
+            LOG.debug("Deferring endpoint reconciliation for {} until discovery cache syncs", request);
+            return new Result(true);
+        }
+        List<ServiceIngressRelation> ingressList = ServiceIngressCache.getInstance()
+                .getIngressName(request.getNamespace(), request.getName());
         if (CollectionUtils.isEmpty(ingressList)) {
             return new Result(false);
         }
 
-        V1Endpoints v1Endpoints = endpointsLister.namespace(request.getNamespace()).get(request.getName());
-        if (Objects.isNull(v1Endpoints)) {
-            // The deletion event is not processed, because deleting all upstreams in the Selector has
-            // the same effect as not deleting them, and they cannot be accessed
-            LOG.info("Cannot find endpoints {}", request);
-            return new Result(false);
-        }
+        V1Service service = findService(request.getNamespace(), request.getName());
+        ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(request.getNamespace(), request.getName(), service);
 
-        updateSelectors(ingressList, v1Endpoints, PluginEnum.DIVIDE.getName());
-        updateSelectors(ingressList, v1Endpoints, PluginEnum.WEB_SOCKET.getName());
+        updateSelectors(ingressList, snapshot, service, PluginEnum.DIVIDE.getName());
+        updateSelectors(ingressList, snapshot, service, PluginEnum.WEB_SOCKET.getName());
         LOG.info("Update selector for endpoint {}", request);
 
         return new Result(false);
     }
 
-    private void updateSelectors(final List<ServiceIngressRelation> ingressList, final V1Endpoints v1Endpoints, final String pluginName) {
+    private V1Service findService(final String namespace, final String serviceName) {
+        Lister<V1Service> nsLister = Objects.nonNull(serviceLister) ? serviceLister.namespace(namespace) : null;
+        return Objects.nonNull(nsLister) ? nsLister.get(serviceName) : null;
+    }
+
+    private void updateSelectors(final List<ServiceIngressRelation> ingressList,
+                                 final ServiceEndpointSnapshot snapshot,
+                                 final V1Service service,
+                                 final String pluginName) {
         if (!ENDPOINT_UPSTREAM_PLUGINS.contains(pluginName)) {
             return;
         }
@@ -128,97 +168,99 @@ public class EndpointsReconciler implements Reconciler {
             if (CollectionUtils.isEmpty(selectorIdList)) {
                 continue;
             }
-            // each ingress selects its own service port, so the upstream handle of an ingress must
-            // be rebuilt with the endpoints of that port
             V1Ingress ingress = ingressLister.namespace(relation.getIngressNamespace()).get(relation.getIngressName());
-            String handle = getUpstreamHandle(endpointAddresses(v1Endpoints, relation.getPort()), pluginName, ingress);
-            if (Objects.isNull(handle)) {
-                LOG.info("Cannot find endpoint addresses of the backend port {} for ingress {}/{}",
-                        relation.getPort(), relation.getIngressNamespace(), relation.getIngressName());
+            List<ResolvedEndpoint> matched = selectEndpoints(snapshot, service, relation.getPort());
+            SelectorPayload payload = buildSelectorPayload(matched, pluginName, ingress);
+            applySelectorPayload(totalSelectors, selectorIdList, payload);
+        }
+    }
+
+    private List<ResolvedEndpoint> selectEndpoints(final ServiceEndpointSnapshot snapshot,
+                                                   final V1Service service,
+                                                   final IngressBackendPort backendPort) {
+        List<ResolvedEndpoint> matched = snapshot.selectForPort(service, backendPort,
+                ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        if (matched.isEmpty() && Objects.isNull(service)) {
+            matched = snapshot.selectForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
+        }
+        return matched;
+    }
+
+    private void applySelectorPayload(final List<SelectorData> totalSelectors,
+                                      final List<String> selectorIdList,
+                                      final SelectorPayload payload) {
+        for (SelectorData selectorData : totalSelectors) {
+            if (!selectorIdList.contains(selectorData.getId())) {
                 continue;
             }
-            totalSelectors.forEach(selectorData -> {
-                if (selectorIdList.contains(selectorData.getId())) {
-                    SelectorData newSelectorData = SelectorData.builder().id(selectorData.getId())
-                            .pluginId(selectorData.getPluginId())
-                            .pluginName(selectorData.getPluginName())
-                            .name(selectorData.getName())
-                            .matchMode(selectorData.getMatchMode())
-                            .type(selectorData.getType())
-                            .sort(selectorData.getSort())
-                            .enabled(selectorData.getEnabled())
-                            .logged(selectorData.getLogged())
-                            .continued(selectorData.getContinued())
-                            .handle(handle)
-                            .conditionList(selectorData.getConditionList())
-                            .matchRestful(selectorData.getMatchRestful()).build();
-                    shenyuCacheRepository.saveOrUpdateSelectorData(newSelectorData);
-                }
-            });
-        }
-    }
-
-    private String getUpstreamHandle(final List<Pair<V1EndpointAddress, String>> addresses, final String pluginName, final V1Ingress ingress) {
-        if (CollectionUtils.isEmpty(addresses)) {
-            return null;
-        }
-        if (PluginEnum.WEB_SOCKET.getName().equals(pluginName)) {
-            List<WebSocketUpstream> res = new ArrayList<>();
-            addresses.forEach(pair -> res.add(WebSocketUpstream.builder()
-                    .upstreamUrl(pair.getLeft().getIp() + ":" + pair.getRight())
-                    .weight(100)
-                    .protocol("ws://")
-                    .warmup(0)
-                    .status(true)
-                    .host("")
-                    .build()));
-            return GsonUtils.getInstance().toJson(res);
-        }
-        List<DivideUpstream> res = new ArrayList<>();
-        for (int i = 0; i < addresses.size(); i++) {
-            Pair<V1EndpointAddress, String> pair = addresses.get(i);
-            DivideUpstream upstream = new DivideUpstream();
-            upstream.setUpstreamUrl(pair.getLeft().getIp() + ":" + pair.getRight());
-            upstream.setWeight(100);
-            upstream.setProtocol(IngressUtils.getUpstreamProtocol(Objects.isNull(ingress) ? null : ingress.getMetadata().getAnnotations(), i, "http://"));
-            upstream.setWarmup(0);
-            upstream.setStatus(true);
-            upstream.setUpstreamHost("");
-            res.add(upstream);
-        }
-        return GsonUtils.getInstance().toJson(res);
-    }
-
-    private List<Pair<V1EndpointAddress, String>> endpointAddresses(final V1Endpoints v1Endpoints, final IngressBackendPort backendPort) {
-        List<Pair<V1EndpointAddress, String>> res = new ArrayList<>();
-        List<V1EndpointSubset> subsets = v1Endpoints.getSubsets();
-        if (CollectionUtils.isNotEmpty(subsets)) {
-            for (V1EndpointSubset subset : subsets) {
-                List<CoreV1EndpointPort> ports = subset.getPorts();
-                List<V1EndpointAddress> addresses = subset.getAddresses();
-                if (CollectionUtils.isEmpty(ports) || CollectionUtils.isEmpty(addresses)) {
-                    continue;
-                }
-                CoreV1EndpointPort endpointPort = IngressBackendPort.selectEndpointPort(ports, backendPort);
-                if (Objects.isNull(endpointPort)) {
-                    continue;
-                }
-                String port = null;
-                if (endpointPort.getPort() > 0) {
-                    port = String.valueOf(endpointPort.getPort());
-                } else {
-                    String endpointPortName = endpointPort.getName();
-                    if (Objects.nonNull(endpointPortName)) {
-                        port = endpointPortName;
-                    }
-                }
-                for (V1EndpointAddress address : addresses) {
-                    if (Objects.nonNull(address.getIp()) && Objects.nonNull(port)) {
-                        res.add(Pair.of(address, port));
-                    }
-                }
+            SelectorData newSelectorData = SelectorData.builder().id(selectorData.getId())
+                    .pluginId(selectorData.getPluginId())
+                    .pluginName(selectorData.getPluginName())
+                    .name(selectorData.getName())
+                    .matchMode(selectorData.getMatchMode())
+                    .type(selectorData.getType())
+                    .sort(selectorData.getSort())
+                    .enabled(selectorData.getEnabled())
+                    .logged(selectorData.getLogged())
+                    .continued(selectorData.getContinued())
+                    .handle(payload.handle())
+                    .conditionList(selectorData.getConditionList())
+                    .matchRestful(selectorData.getMatchRestful()).build();
+            if (Objects.nonNull(payload.discoveryUpstreams())) {
+                shenyuCacheRepository.saveOrUpdateSelectorData(newSelectorData, payload.discoveryUpstreams());
+            } else {
+                shenyuCacheRepository.saveOrUpdateSelectorData(newSelectorData);
             }
         }
-        return res;
+    }
+
+    private SelectorPayload buildSelectorPayload(final List<ResolvedEndpoint> matched,
+                                                 final String pluginName,
+                                                 final V1Ingress ingress) {
+        if (PluginEnum.WEB_SOCKET.getName().equals(pluginName)) {
+            List<WebSocketUpstream> res = new ArrayList<>();
+            for (ResolvedEndpoint endpoint : matched) {
+                if (!endpoint.routable()) {
+                    continue;
+                }
+                res.add(WebSocketUpstream.builder()
+                        .upstreamUrl(endpoint.authority())
+                        .weight(DEFAULT_WEIGHT)
+                        .protocol(WS_PROTOCOL)
+                        .warmup(0)
+                        .status(true)
+                        .host("")
+                        .build());
+            }
+            return new SelectorPayload(GsonUtils.getInstance().toJson(res), null);
+        }
+        Map<String, String> annotations = Objects.nonNull(ingress) && Objects.nonNull(ingress.getMetadata())
+                ? ingress.getMetadata().getAnnotations() : null;
+        boolean hasRichMetadata = DiscoveryUpstreamConverter.hasLifecycleMetadata(matched);
+        List<DivideUpstream> res = new ArrayList<>();
+        List<DiscoveryUpstreamData> discoveryUpstreams = hasRichMetadata ? new ArrayList<>(matched.size()) : null;
+        int routableIndex = 0;
+        for (ResolvedEndpoint endpoint : matched) {
+            String protocol = IngressUtils.getUpstreamProtocol(annotations, routableIndex, HTTP_PROTOCOL);
+            if (endpoint.routable()) {
+                DivideUpstream upstream = new DivideUpstream();
+                upstream.setUpstreamUrl(endpoint.authority());
+                upstream.setWeight(DEFAULT_WEIGHT);
+                upstream.setProtocol(protocol);
+                upstream.setWarmup(0);
+                upstream.setStatus(true);
+                upstream.setUpstreamHost("");
+                res.add(upstream);
+                routableIndex++;
+            }
+            if (Objects.nonNull(discoveryUpstreams)) {
+                discoveryUpstreams.add(DiscoveryUpstreamConverter.toDiscoveryUpstream(
+                        endpoint, protocol, DEFAULT_WEIGHT));
+            }
+        }
+        return new SelectorPayload(GsonUtils.getInstance().toJson(res), discoveryUpstreams);
+    }
+
+    private record SelectorPayload(String handle, List<DiscoveryUpstreamData> discoveryUpstreams) {
     }
 }

@@ -19,17 +19,25 @@ package org.apache.shenyu.springboot.starter.k8s;
 
 import io.kubernetes.client.extended.controller.Controller;
 import io.kubernetes.client.extended.controller.ControllerManager;
+import io.kubernetes.client.extended.controller.DefaultController;
 import io.kubernetes.client.extended.controller.builder.ControllerBuilder;
 import io.kubernetes.client.extended.controller.builder.DefaultControllerBuilder;
+import io.kubernetes.client.extended.controller.reconciler.Request;
+import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
+import io.kubernetes.client.informer.ResourceEventHandler;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.SharedInformerFactory;
+import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiClient;
 import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.apis.CoreV1Api;
+import io.kubernetes.client.openapi.models.V1EndpointSlice;
+import io.kubernetes.client.openapi.models.V1EndpointSliceList;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1EndpointsList;
 import io.kubernetes.client.openapi.models.V1Ingress;
 import io.kubernetes.client.openapi.models.V1IngressList;
+import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1Secret;
 import io.kubernetes.client.openapi.models.V1SecretList;
 import io.kubernetes.client.openapi.models.V1Service;
@@ -39,6 +47,12 @@ import org.apache.commons.collections4.MapUtils;
 import org.apache.shenyu.common.config.NettyHttpProperties;
 import org.apache.shenyu.common.config.ssl.ShenyuSniAsyncMapping;
 import org.apache.shenyu.common.exception.ShenyuException;
+import org.apache.shenyu.k8s.discovery.EndpointSliceDiscovery;
+import org.apache.shenyu.k8s.discovery.EndpointSliceEventHandler;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoverySupport;
+import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.IngressPluginDefinition;
 import org.apache.shenyu.k8s.parser.IngressParser;
 import org.apache.shenyu.k8s.reconciler.EndpointsReconciler;
@@ -54,6 +68,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import reactor.netty.tcp.TcpSslContextSpec;
 
 import java.io.ByteArrayInputStream;
@@ -74,6 +89,8 @@ import java.util.stream.Collectors;
 @ConditionalOnProperty(name = "shenyu.k8s.mode", havingValue = "ingress", matchIfMissing = true)
 @EnableConfigurationProperties(ShenyuKubernetesControllerProperties.class)
 public class IngressControllerConfiguration {
+
+    private static final String CORE_API_VERSION = "v1";
 
     /**
      * Controller Manager.
@@ -158,39 +175,118 @@ public class IngressControllerConfiguration {
     }
 
     /**
+     * Resolve backend discovery mode ({@code AUTO | ENDPOINTSLICE | ENDPOINTS}) once at startup.
+     *
+     * @param apiClient Kubernetes API client
+     * @param environment Spring environment
+     * @return concrete discovery mode ({@code ENDPOINTSLICE} or {@code ENDPOINTS})
+     */
+    @Bean("k8s-discovery-mode")
+    public KubernetesDiscoveryMode k8sDiscoveryMode(final ApiClient apiClient, final Environment environment) {
+        KubernetesDiscoveryMode configured = KubernetesDiscoveryMode.parse(
+                environment.getProperty(KubernetesDiscoverySupport.DISCOVERY_MODE_PROPERTY));
+        return KubernetesDiscoverySupport.resolveMode(apiClient, configured);
+    }
+
+    /**
+     * Unified backend discovery backed by {@code discovery.k8s.io/v1} EndpointSlices or legacy
+     * {@code core/v1} Endpoints, registering only the active informer on {@link SharedInformerFactory}.
+     *
+     * @param apiClient apiClient
+     * @param sharedInformerFactory sharedInformerFactory
+     * @param discoveryMode resolved discovery mode
+     * @return service endpoint discovery
+     */
+    @Bean
+    public ServiceEndpointDiscovery serviceEndpointDiscovery(
+            final ApiClient apiClient,
+            final SharedInformerFactory sharedInformerFactory,
+            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode) {
+        if (discoveryMode == KubernetesDiscoveryMode.ENDPOINTSLICE) {
+            GenericKubernetesApi<V1EndpointSlice, V1EndpointSliceList> sliceApi = new GenericKubernetesApi<>(
+                    V1EndpointSlice.class, V1EndpointSliceList.class,
+                    "discovery.k8s.io", CORE_API_VERSION, "endpointslices", apiClient);
+            SharedIndexInformer<V1EndpointSlice> sliceInformer =
+                    sharedInformerFactory.sharedIndexInformerFor(sliceApi, V1EndpointSlice.class, 0);
+            return new EndpointSliceDiscovery(sliceInformer);
+        }
+        GenericKubernetesApi<V1Endpoints, V1EndpointsList> endpointsApi = new GenericKubernetesApi<>(
+                V1Endpoints.class, V1EndpointsList.class, "", CORE_API_VERSION, "endpoints", apiClient);
+        SharedIndexInformer<V1Endpoints> endpointsInformer =
+                sharedInformerFactory.sharedIndexInformerFor(endpointsApi, V1Endpoints.class, 0);
+        return new LegacyEndpointsDiscovery(endpointsInformer);
+    }
+
+    /**
      * Endpoints Controller.
      *
      * @param sharedInformerFactory sharedInformerFactory
      * @param endpointsReconciler endpointsReconciler
      * @param properties controller properties
+     * @param discoveryMode resolved discovery mode
      * @return Endpoints Controller
      */
     @Bean("endpoints-controller")
-    public Controller endpointsController(final SharedInformerFactory sharedInformerFactory, final EndpointsReconciler endpointsReconciler,
-                                          final ShenyuKubernetesControllerProperties properties) {
+    public Controller endpointsController(final SharedInformerFactory sharedInformerFactory,
+                                          final EndpointsReconciler endpointsReconciler,
+                                          final ShenyuKubernetesControllerProperties properties,
+                                          @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode) {
         DefaultControllerBuilder builder = ControllerBuilder.defaultBuilder(sharedInformerFactory);
+        builder.withWorkerCount(properties.getWorkerCount());
+        if (discoveryMode == KubernetesDiscoveryMode.ENDPOINTSLICE) {
+            SharedIndexInformer<V1EndpointSlice> sliceInformer =
+                    sharedInformerFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
+            SharedIndexInformer<V1Service> serviceInformer =
+                    sharedInformerFactory.getExistingSharedIndexInformer(V1Service.class);
+            if (Objects.nonNull(sliceInformer)) {
+                builder.withReadyFunc(sliceInformer::hasSynced);
+            }
+            DefaultController controller = (DefaultController) builder
+                    .withReconciler(endpointsReconciler)
+                    .withName("endpointsController")
+                    .build();
+            attachEndpointSliceTriggers(sliceInformer, serviceInformer, controller.getWorkQueue(),
+                    properties.getResyncPeriod().toMillis());
+            return controller;
+        }
         builder = builder.watch(q -> ControllerBuilder.controllerWatchBuilder(V1Endpoints.class, q)
                 .withResyncPeriod(properties.getResyncPeriod())
                 .build());
-        builder.withWorkerCount(properties.getWorkerCount());
         return builder.withReconciler(endpointsReconciler).withName("endpointsController").build();
+    }
+
+    private void attachEndpointSliceTriggers(final SharedIndexInformer<V1EndpointSlice> sliceInformer,
+                                             final SharedIndexInformer<V1Service> serviceInformer,
+                                             final RateLimitingQueue<Request> queue,
+                                             final long resyncMillis) {
+        if (Objects.nonNull(sliceInformer)) {
+            sliceInformer.addEventHandlerWithResyncPeriod(
+                    new EndpointSliceEventHandler((namespace, serviceName) -> queue.add(new Request(namespace, serviceName))),
+                    resyncMillis);
+        }
+        if (Objects.nonNull(serviceInformer)) {
+            serviceInformer.addEventHandlerWithResyncPeriod(new ServiceRequeueHandler(queue), resyncMillis);
+        }
     }
 
     /**
      * EndpointsReconciler.
      *
      * @param ingressInformer ingressInformer
-     * @param endpointsInformer endpointsInformer
+     * @param serviceInformer serviceInformer
+     * @param endpointDiscovery unified endpoint discovery
      * @param shenyuCacheRepository shenyuCacheRepository
      * @param apiClient apiClient
      * @return EndpointsReconciler
      */
     @Bean
     public EndpointsReconciler endpointsReconciler(final SharedIndexInformer<V1Ingress> ingressInformer,
-                                                   final SharedIndexInformer<V1Endpoints> endpointsInformer,
+                                                   final SharedIndexInformer<V1Service> serviceInformer,
+                                                   final ServiceEndpointDiscovery endpointDiscovery,
                                                    final ShenyuCacheRepository shenyuCacheRepository,
                                                    final ApiClient apiClient) {
-        return new EndpointsReconciler(ingressInformer, endpointsInformer, shenyuCacheRepository, apiClient);
+        return new EndpointsReconciler(ingressInformer, serviceInformer, endpointDiscovery,
+                shenyuCacheRepository, apiClient);
     }
 
     /**
@@ -214,15 +310,23 @@ public class IngressControllerConfiguration {
      * IngressParser.
      *
      * @param serviceInformer serviceInformer
-     * @param endpointsInformer endpointsInformer
+     * @param sharedInformerFactory sharedInformerFactory
+     * @param endpointDiscovery unified endpoint discovery
      * @param pluginDefinitions external plugin definitions
      * @return IngressParser
      */
     @Bean
-    public IngressParser ingressParser(final SharedIndexInformer<V1Service> serviceInformer, final SharedIndexInformer<V1Endpoints> endpointsInformer,
+    public IngressParser ingressParser(final SharedIndexInformer<V1Service> serviceInformer,
+                                       final SharedInformerFactory sharedInformerFactory,
+                                       final ServiceEndpointDiscovery endpointDiscovery,
                                        final ObjectProvider<IngressPluginDefinition> pluginDefinitions) {
         List<IngressPluginDefinition> orderedDefinitions = pluginDefinitions.orderedStream().collect(Collectors.toList());
-        return new IngressParser(serviceInformer, endpointsInformer, orderedDefinitions);
+        SharedIndexInformer<V1Endpoints> endpointsInformer =
+                sharedInformerFactory.getExistingSharedIndexInformer(V1Endpoints.class);
+        Lister<V1Endpoints> endpointsLister = Objects.nonNull(endpointsInformer)
+                && Objects.nonNull(endpointsInformer.getIndexer())
+                ? new Lister<>(endpointsInformer.getIndexer()) : null;
+        return new IngressParser(serviceInformer, endpointDiscovery, endpointsLister, orderedDefinitions);
     }
 
     /**
@@ -237,20 +341,6 @@ public class IngressControllerConfiguration {
         GenericKubernetesApi<V1Service, V1ServiceList> genericApi = new GenericKubernetesApi<>(V1Service.class,
                 V1ServiceList.class, "", "v1", "services", apiClient);
         return sharedInformerFactory.sharedIndexInformerFor(genericApi, V1Service.class, 0);
-    }
-
-    /**
-     * EndpointsInformer.
-     *
-     * @param apiClient apiClient
-     * @param sharedInformerFactory sharedInformerFactory
-     * @return endpointsInformer
-     */
-    @Bean
-    public SharedIndexInformer<V1Endpoints> endpointsInformer(final ApiClient apiClient, final SharedInformerFactory sharedInformerFactory) {
-        GenericKubernetesApi<V1Endpoints, V1EndpointsList> genericApi = new GenericKubernetesApi<>(V1Endpoints.class,
-                V1EndpointsList.class, "", "v1", "endpoints", apiClient);
-        return sharedInformerFactory.sharedIndexInformerFor(genericApi, V1Endpoints.class, 0);
     }
 
     /**
@@ -310,5 +400,36 @@ public class IngressControllerConfiguration {
             }
         }
         return TcpSslContextSpec.forServer(new ByteArrayInputStream(new byte[]{}), new ByteArrayInputStream(new byte[]{}));
+    }
+
+    private static final class ServiceRequeueHandler implements ResourceEventHandler<V1Service> {
+
+        private final RateLimitingQueue<Request> queue;
+
+        private ServiceRequeueHandler(final RateLimitingQueue<Request> queue) {
+            this.queue = queue;
+        }
+
+        @Override
+        public void onAdd(final V1Service service) {
+            enqueue(service);
+        }
+
+        @Override
+        public void onUpdate(final V1Service oldService, final V1Service newService) {
+            enqueue(newService);
+        }
+
+        @Override
+        public void onDelete(final V1Service service, final boolean deletedFinalStateUnknown) {
+            enqueue(service);
+        }
+
+        private void enqueue(final V1Service service) {
+            V1ObjectMeta metadata = Objects.nonNull(service) ? service.getMetadata() : null;
+            if (Objects.nonNull(metadata) && Objects.nonNull(metadata.getNamespace()) && Objects.nonNull(metadata.getName())) {
+                queue.add(new Request(metadata.getNamespace(), metadata.getName()));
+            }
+        }
     }
 }

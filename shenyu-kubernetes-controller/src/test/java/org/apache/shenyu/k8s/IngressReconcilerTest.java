@@ -156,10 +156,10 @@ public final class IngressReconcilerTest {
         assertTrue(ingressRelations.stream().anyMatch(relation -> relation.isSameIngress(NAMESPACE, INGRESS_NAME)));
         verify(shenyuCacheRepository).saveOrUpdateRuleData(any());
 
-        // the selector is first saved with the ingress backend port and then refreshed with the endpoints port
+        // the selector resolves the actual container endpoint port on initial parse and refresh
         assertEquals(2, savedSelectorData.size());
         assertEquals(PluginEnum.DIVIDE.getName(), savedSelectorData.get(0).getPluginName());
-        assertThat(savedSelectorData.get(0).getHandle(), containsString("10.0.0.1:" + BACKEND_PORT));
+        assertThat(savedSelectorData.get(0).getHandle(), containsString("10.0.0.1:" + ENDPOINT_PORT));
         assertThat(savedSelectorData.get(1).getHandle(), containsString("10.0.0.1:" + ENDPOINT_PORT));
         assertEquals(savedSelectorData.get(0).getId(), savedSelectorData.get(1).getId());
     }
