@@ -25,6 +25,7 @@ import org.apache.shenyu.plugin.api.result.ShenyuResultEnum;
 import org.apache.shenyu.plugin.api.result.ShenyuResultWrap;
 import org.apache.shenyu.plugin.api.utils.HttpRouteDeadline;
 import org.apache.shenyu.plugin.api.utils.WebFluxResultUtils;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyPermit;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.core.io.buffer.NettyDataBuffer;
 import org.springframework.core.io.buffer.NettyDataBufferFactory;
@@ -75,6 +76,12 @@ public class NettyClientMessageWriter implements MessageWriter {
             if (Objects.nonNull(attempt)) {
                 body = body.doOnComplete(attempt::received);
             }
+            AdaptiveConcurrencyPermit permit = exchange.getAttribute(AdaptiveConcurrencyPermit.ATTRIBUTE);
+            if (Objects.nonNull(permit)) {
+                body = body.doOnComplete(permit::completeBody)
+                        .doOnError(ignored -> permit.failBody())
+                        .doOnCancel(() -> handleBodyCancel(exchange, permit));
+            }
             MediaType contentType = response.getHeaders().getContentType();
 
             Mono<Void> responseMono = isStreamingMediaType(contentType)
@@ -100,6 +107,18 @@ public class NettyClientMessageWriter implements MessageWriter {
         Connection connection = exchange.getAttribute(Constants.CLIENT_RESPONSE_CONN_ATTR);
         if (Objects.nonNull(connection)) {
             connection.dispose();
+        }
+    }
+
+    private static void handleBodyCancel(final ServerWebExchange exchange, final AdaptiveConcurrencyPermit permit) {
+        HttpRouteDeadline attempt = exchange.getAttribute(HttpRouteDeadline.ATTEMPT);
+        HttpRouteDeadline request = exchange.getAttribute(HttpRouteDeadline.REQUEST);
+        boolean attemptExpired = Objects.nonNull(attempt) && attempt.expired();
+        boolean requestExpired = Objects.nonNull(request) && request.expired();
+        if (attemptExpired || requestExpired) {
+            permit.failBody();
+        } else {
+            permit.cancelBody();
         }
     }
 

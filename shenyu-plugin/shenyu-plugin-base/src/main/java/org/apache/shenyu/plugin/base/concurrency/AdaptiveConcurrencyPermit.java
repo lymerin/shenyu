@@ -23,13 +23,34 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Single-attempt concurrency permit owning exact-once sampling and exact-once release semantics.
  *
  * <p>Holds a direct reference to its originating {@link AdaptiveConcurrencyLimiter} so rule updates
- * or removals never strand in-flight permits.</p>
+ * or removals never strand in-flight permits. Upstream TTFB is captured when response headers arrive
+ * and committed only when the upstream body completes cleanly; mid-body upstream errors instead
+ * record a drop, while cancellations discard the pending sample.</p>
  */
 public final class AdaptiveConcurrencyPermit {
 
-    private final AdaptiveConcurrencyLimiter limiter;
+    /**
+     * Exchange attribute holding the currently active attempt permit.
+     */
+    public static final String ATTRIBUTE = AdaptiveConcurrencyPermit.class.getName();
 
-    private final long acquiredNanos;
+    /**
+     * Exchange attribute holding the matched rule's concurrency binding.
+     */
+    public static final String BINDING_ATTRIBUTE = AdaptiveConcurrencyPermit.class.getName() + ".binding";
+
+    /**
+     * Exchange attribute set to {@link Boolean#TRUE} when an attempt is locally rejected.
+     */
+    public static final String REJECTED_ATTRIBUTE = AdaptiveConcurrencyPermit.class.getName() + ".rejected";
+
+    /**
+     * Exchange attribute set to {@link Boolean#TRUE} when an initial attempt failed on an upstream before failover.
+     */
+    public static final String INITIAL_UPSTREAM_FAILED_ATTRIBUTE =
+            AdaptiveConcurrencyPermit.class.getName() + ".initialUpstreamFailed";
+
+    private final AdaptiveConcurrencyLimiter limiter;
 
     private final int admittedInFlight;
 
@@ -37,9 +58,17 @@ public final class AdaptiveConcurrencyPermit {
 
     private final boolean enforced;
 
+    private final AtomicBoolean transportMarked = new AtomicBoolean(false);
+
     private final AtomicBoolean sampled = new AtomicBoolean(false);
 
     private final AtomicBoolean released = new AtomicBoolean(false);
+
+    private final AtomicBoolean bodyOwned = new AtomicBoolean(false);
+
+    private volatile long transportStartNanos;
+
+    private volatile long capturedTtfbNanos = -1L;
 
     AdaptiveConcurrencyPermit(final AdaptiveConcurrencyLimiter limiter,
                               final long acquiredNanos,
@@ -47,20 +76,68 @@ public final class AdaptiveConcurrencyPermit {
                               final long admittedProbeEpoch,
                               final boolean enforced) {
         this.limiter = limiter;
-        this.acquiredNanos = acquiredNanos;
+        this.transportStartNanos = acquiredNanos;
         this.admittedInFlight = admittedInFlight;
         this.admittedProbeEpoch = admittedProbeEpoch;
         this.enforced = enforced;
     }
 
     /**
-     * Commit a healthy upstream response sample.
+     * Mark the moment upstream transmission starts (after local connection-pool acquisition),
+     * excluding local pool queue wait from the upstream latency sample.
+     */
+    public void markTransportStart() {
+        if (transportMarked.compareAndSet(false, true)) {
+            this.transportStartNanos = limiter.nanoTime();
+        }
+    }
+
+    /**
+     * Capture the pure upstream TTFB when healthy response headers arrive, deferring commit until
+     * body completion so subsequent upstream body failures can still record a drop.
+     */
+    public void captureHeaderSuccess() {
+        if (capturedTtfbNanos < 0L) {
+            capturedTtfbNanos = Math.max(1L, limiter.nanoTime() - transportStartNanos);
+        }
+    }
+
+    /**
+     * Commit a healthy upstream response sample immediately (used by direct callers or on clean completion).
      */
     public void recordSuccess() {
         if (sampled.compareAndSet(false, true)) {
-            long elapsed = Math.max(1L, limiter.nanoTime() - acquiredNanos);
+            long elapsed = capturedTtfbNanos > 0L
+                    ? capturedTtfbNanos
+                    : Math.max(1L, limiter.nanoTime() - transportStartNanos);
             limiter.recordSuccess(elapsed, admittedInFlight, admittedProbeEpoch, enforced);
         }
+    }
+
+    /**
+     * Commit the previously captured TTFB sample (if any) and release the permit on clean body completion.
+     */
+    public void completeBody() {
+        if (capturedTtfbNanos > 0L) {
+            recordSuccess();
+        }
+        release();
+    }
+
+    /**
+     * Record a drop and release the permit when the upstream body fails mid-stream.
+     */
+    public void failBody() {
+        recordDrop();
+        release();
+    }
+
+    /**
+     * Discard any pending sample and release the permit when the response body is cancelled.
+     */
+    public void cancelBody() {
+        ignoreSample();
+        release();
     }
 
     /**
@@ -77,6 +154,25 @@ public final class AdaptiveConcurrencyPermit {
      */
     public void ignoreSample() {
         sampled.set(true);
+    }
+
+    /**
+     * Transfer release responsibility to an owned response body publisher so pre-body cancellation
+     * drains do not prematurely release the permit before upstream transport finishes.
+     *
+     * @return true if this caller claimed body ownership
+     */
+    public boolean claimBodyOwnership() {
+        return bodyOwned.compareAndSet(false, true);
+    }
+
+    /**
+     * Whether a response body publisher owns release of this permit.
+     *
+     * @return true when body ownership was claimed
+     */
+    public boolean isBodyOwned() {
+        return bodyOwned.get();
     }
 
     /**

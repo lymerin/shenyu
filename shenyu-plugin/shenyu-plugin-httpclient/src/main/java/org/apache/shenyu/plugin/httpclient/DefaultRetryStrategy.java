@@ -27,6 +27,7 @@ import org.apache.shenyu.loadbalancer.entity.Upstream;
 import org.apache.shenyu.plugin.api.utils.HttpRouteDeadline;
 import org.apache.shenyu.plugin.api.utils.RequestUrlUtils;
 import org.apache.shenyu.plugin.base.circuitbreaker.UpstreamCircuitBreaker;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyRejectedException;
 import org.apache.shenyu.plugin.base.utils.LoadbalancerUtils;
 import org.apache.shenyu.plugin.base.utils.UpstreamAttemptOwner;
 import org.apache.shenyu.plugin.base.utils.UpstreamRoutingContext;
@@ -94,13 +95,19 @@ public class DefaultRetryStrategy<R> implements RetryStrategy<R> {
                     .onErrorMap(ShenyuTimeoutException.class, th -> new ResponseStatusException(HttpStatus.REQUEST_TIMEOUT, th.getMessage(), th))
                     .onErrorMap(java.util.concurrent.TimeoutException.class, th -> new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT, th.getMessage(), th));
         }
-        return executeFailover(clientResponse, exchange, duration, retryTimes, Duration.ZERO, th -> true);
+        return executeFailover(clientResponse, exchange, duration, retryTimes, Duration.ZERO,
+                th -> !(th instanceof AdaptiveConcurrencyRejectedException));
     }
 
     private static boolean isRetryable(final Throwable error) {
         return (error instanceof TimeoutException || error instanceof io.netty.channel.ConnectTimeoutException
                 || error instanceof io.netty.handler.timeout.ReadTimeoutException || error instanceof IllegalStateException)
                 && !(error instanceof org.springframework.core.io.buffer.DataBufferLimitException);
+    }
+
+    private static boolean isLocalReject(final Throwable error) {
+        return error instanceof ShenyuLocalRejectException
+                || error instanceof AdaptiveConcurrencyRejectedException;
     }
 
     /**
@@ -118,10 +125,10 @@ public class DefaultRetryStrategy<R> implements RetryStrategy<R> {
                            final int retryTimes, final Duration backoff, final Predicate<Throwable> retryFilter) {
         final Set<URI> exclude = new HashSet<>(Collections.singletonList(Objects.requireNonNull(exchange.getAttribute(Constants.HTTP_URI))));
         final UpstreamAttemptOwner owner = exchange.getAttribute(UpstreamAttemptOwner.ATTRIBUTE);
-        // a gateway-local rejection (e.g. the request-body limit) is not an upstream
-        // failure: failover must not consume a retry on it and the exhausted-retries
-        // mapping must not replace it with a 503 that would count toward the breaker
-        final Predicate<Throwable> retryable = th -> !(th instanceof ShenyuLocalRejectException) && retryFilter.test(th);
+        // a gateway-local rejection (e.g. request-body limit or adaptive concurrency shedding)
+        // is not an upstream failure: failover must not consume a retry on it and the
+        // exhausted-retries mapping must not replace it with a 503 that would count toward the breaker
+        final Predicate<Throwable> retryable = th -> !isLocalReject(th) && retryFilter.test(th);
         Mono<R> result = clientResponse;
         if (Objects.nonNull(owner)) {
             // Bind the release to the initial attempt itself, not to the composed failover chain:

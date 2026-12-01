@@ -24,6 +24,7 @@ import org.apache.shenyu.common.enums.ResultEnum;
 import org.apache.shenyu.common.enums.UniqueHeaderEnum;
 import org.apache.shenyu.plugin.api.utils.HttpRouteDeadline;
 import org.apache.shenyu.plugin.api.utils.HttpRouteResponseHeaders;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyPermit;
 import org.apache.shenyu.plugin.base.utils.MediaTypeUtils;
 import org.apache.shenyu.plugin.httpclient.config.UpstreamPoolGroupRegistry;
 import org.apache.shenyu.plugin.httpclient.exception.ShenyuUpstreamStatusException;
@@ -157,6 +158,7 @@ public class WebClientPlugin extends AbstractHttpClientPlugin<ResponseEntity<Flu
         HttpRouteDeadline attempt = exchange.getAttribute(HttpRouteDeadline.ATTEMPT);
         return responseSpec.toEntityFlux(DataBuffer.class)
                 .map(entity -> Objects.isNull(attempt) ? entity : ownResponse(entity, attempt))
+                .map(entity -> bindPermitToBody(exchange, entity))
                 .flatMap(fluxResponseEntity -> {
                     if (fluxResponseEntity.getStatusCode().is2xxSuccessful()) {
                         exchange.getAttributes().put(Constants.CLIENT_RESPONSE_RESULT_TYPE, ResultEnum.SUCCESS.getName());
@@ -195,6 +197,36 @@ public class WebClientPlugin extends AbstractHttpClientPlugin<ResponseEntity<Flu
         Flux<DataBuffer> owned = Flux.defer(() -> claimed.compareAndSet(false, true)
                 ? body.doOnComplete(attempt::received) : Flux.error(new IllegalStateException("HTTP response body already claimed")));
         return new ResponseEntity<>(owned, entity.getHeaders(), entity.getStatusCode());
+    }
+
+    private ResponseEntity<Flux<DataBuffer>> bindPermitToBody(final ServerWebExchange exchange,
+                                                              final ResponseEntity<Flux<DataBuffer>> entity) {
+        AdaptiveConcurrencyPermit permit = exchange.getAttribute(AdaptiveConcurrencyPermit.ATTRIBUTE);
+        if (Objects.isNull(permit)) {
+            return entity;
+        }
+        Flux<DataBuffer> body = entity.getBody();
+        if (Objects.isNull(body)) {
+            permit.completeBody();
+            return entity;
+        }
+        Flux<DataBuffer> tracked = Flux.defer(() -> {
+            permit.claimBodyOwnership();
+            return body.doOnComplete(permit::completeBody)
+                    .doOnError(ignored -> permit.failBody())
+                    .doOnCancel(() -> handleBodyCancel(exchange, permit));
+        });
+        return new ResponseEntity<>(tracked, entity.getHeaders(), entity.getStatusCode());
+    }
+
+    private static void handleBodyCancel(final ServerWebExchange exchange, final AdaptiveConcurrencyPermit permit) {
+        HttpRouteDeadline attempt = exchange.getAttribute(HttpRouteDeadline.ATTEMPT);
+        HttpRouteDeadline request = exchange.getAttribute(HttpRouteDeadline.REQUEST);
+        if ((Objects.nonNull(attempt) && attempt.expired()) || (Objects.nonNull(request) && request.expired())) {
+            permit.failBody();
+        } else {
+            permit.cancelBody();
+        }
     }
 
     @Override

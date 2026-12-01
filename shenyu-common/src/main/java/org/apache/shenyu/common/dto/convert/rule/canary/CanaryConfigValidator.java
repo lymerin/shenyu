@@ -24,6 +24,7 @@ import com.google.re2j.Pattern;
 import com.google.re2j.PatternSyntaxException;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.dto.ConditionData;
+import org.apache.shenyu.common.dto.convert.rule.concurrency.AdaptiveConcurrencyConfigValidator;
 import org.apache.shenyu.common.dto.convert.rule.impl.DivideRuleHandle;
 import org.apache.shenyu.common.dto.convert.rule.sticky.StickySessionConfigValidator;
 import org.apache.shenyu.common.enums.RetryEnum;
@@ -59,6 +60,7 @@ public final class CanaryConfigValidator {
                 validate(object(canary, "canary"));
             }
             StickySessionConfigValidator.validateJson(root.get("sticky"));
+            AdaptiveConcurrencyConfigValidator.validateJson(root.get("adaptiveConcurrency"));
             DivideRuleHandle result = GsonUtils.getInstance().fromJson(root, DivideRuleHandle.class);
             if (Objects.isNull(result)) {
                 // the adapter always instantiates the handle for a JSON object; keep the

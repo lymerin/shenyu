@@ -63,6 +63,7 @@ import org.apache.shenyu.common.constant.AdminConstants;
 import org.apache.shenyu.common.dto.ConditionData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.convert.rule.canary.CanaryConfigValidator;
+import org.apache.shenyu.common.dto.convert.rule.concurrency.AdaptiveConcurrencyConfigValidator;
 import org.apache.shenyu.common.dto.convert.rule.impl.DivideRuleHandle;
 import org.apache.shenyu.common.dto.convert.rule.sticky.StickySessionConfigValidator;
 import org.apache.shenyu.common.enums.MatchModeEnum;
@@ -281,6 +282,7 @@ public class RuleServiceImpl implements RuleService {
                         name -> validateCanaryDictionary("paramType", name), name -> validateCanaryDictionary("operator", name));
             }
             StickySessionConfigValidator.validate(divide.getSticky());
+            AdaptiveConcurrencyConfigValidator.validate(divide.getAdaptiveConcurrency());
         } catch (IllegalArgumentException ex) {
             throw new ShenyuAdminException(ex.getMessage(), ex);
         }

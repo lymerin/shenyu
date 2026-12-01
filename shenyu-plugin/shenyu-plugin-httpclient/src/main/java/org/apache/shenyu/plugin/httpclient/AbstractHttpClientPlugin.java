@@ -34,6 +34,7 @@ import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.dto.convert.rule.concurrency.AdaptiveConcurrencyConfig;
 import org.apache.shenyu.common.enums.HeaderUniqueStrategyEnum;
 import org.apache.shenyu.common.enums.HttpRetryBackoffSpecEnum;
 import org.apache.shenyu.common.enums.RetryEnum;
@@ -45,6 +46,9 @@ import org.apache.shenyu.plugin.base.circuitbreaker.ShenyuLocalRejectException;
 import org.apache.shenyu.plugin.api.ShenyuPluginChain;
 import org.apache.shenyu.plugin.api.context.ShenyuContext;
 import org.apache.shenyu.plugin.base.circuitbreaker.UpstreamCircuitBreaker;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyPermit;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyRegistry;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyRejectedException;
 import org.apache.shenyu.plugin.api.result.ShenyuResultEnum;
 import org.apache.shenyu.plugin.api.result.ShenyuResultWrap;
 import org.apache.shenyu.plugin.api.tracing.TraceContextCarrier;
@@ -59,6 +63,8 @@ import org.springframework.core.io.buffer.DataBufferLimitException;
 import org.springframework.core.io.buffer.DataBufferUtils;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.Disposable;
@@ -116,7 +122,12 @@ public abstract class AbstractHttpClientPlugin<R> implements ShenyuPlugin {
                 ? getCachedRequestBody(exchange)
                 : exchange.getRequest().getBody();
         final Mono<R> response = withAttemptTimeout(exchange, duration, () -> doRequest(exchange, httpMethod, uri, requestBody))
-                .doOnError(e -> LOG.error(e.getMessage(), e));
+                .doOnError(e -> {
+                    LOG.error(e.getMessage(), e);
+                    if (isUpstreamFailure(e)) {
+                        exchange.getAttributes().put(AdaptiveConcurrencyPermit.INITIAL_UPSTREAM_FAILED_ATTRIBUTE, Boolean.TRUE);
+                    }
+                });
         final Mono<R> retriedResponse = retryTimes <= 0
                 ? response
                 : executeWithRetry(response, exchange, duration, retryTimes);
@@ -131,20 +142,34 @@ public abstract class AbstractHttpClientPlugin<R> implements ShenyuPlugin {
                     return Objects.isNull(attempt) ? chain.execute(exchange)
                             : attempt.finish(Mono.defer(() -> chain.execute(exchange)))
                                     .onErrorMap(TimeoutException.class, HttpRouteDeadline::gatewayTimeout);
-                });
+                })
+                .onErrorResume(AdaptiveConcurrencyRejectedException.class, ex -> writeConcurrencyRejected(exchange, ex));
         // The aggregation subscription intentionally outlives individual retry attempts: a timed out
         // attempt must not discard the body that a later retry still needs. It is disposed when the
         // logical request terminates, which also releases the buffers accumulated so far.
-        Mono<Void> owned = exchange.getAttributes().containsKey(HttpRouteDeadline.REQUEST)
-                ? result.doFinally(signal -> {
-                    if (exchange.getAttributes().remove(HttpRouteDeadline.ATTEMPT) instanceof HttpRouteDeadline attempt) {
-                        attempt.abandon();
-                    }
-                }) : result;
+        boolean trackDeadline = exchange.getAttributes().containsKey(HttpRouteDeadline.REQUEST);
+        boolean trackConcurrency = exchange.getAttributes().containsKey(AdaptiveConcurrencyPermit.BINDING_ATTRIBUTE);
+        Mono<Void> owned = result;
+        if (trackConcurrency) {
+            owned = owned.doOnSuccess(ignored -> finalizeFallbackSuccess(exchange))
+                    .doOnError(err -> finalizeFallbackError(exchange, err))
+                    .doOnCancel(() -> cancelFallbackPermit(exchange));
+        }
+        if (trackDeadline) {
+            owned = owned.doFinally(signal -> {
+                if (exchange.getAttributes().remove(HttpRouteDeadline.ATTEMPT) instanceof HttpRouteDeadline attempt) {
+                    attempt.abandon();
+                }
+            });
+        }
         return cacheRequestBody ? owned.doFinally(signalType -> disposeCachedRequestBody(exchange)) : owned;
     }
 
     static <T> Mono<T> withAttemptTimeout(final ServerWebExchange exchange, final Duration duration, final Supplier<Mono<T>> send) {
+        return withAdaptiveConcurrency(exchange, () -> withRawAttemptTimeout(exchange, duration, send));
+    }
+
+    private static <T> Mono<T> withRawAttemptTimeout(final ServerWebExchange exchange, final Duration duration, final Supplier<Mono<T>> send) {
         HttpRouteDeadline request = exchange.getAttribute(HttpRouteDeadline.REQUEST);
         if (Objects.isNull(request)) {
             return send.get()
@@ -159,6 +184,169 @@ public abstract class AbstractHttpClientPlugin<R> implements ShenyuPlugin {
             return attempt.limit(send.get())
                     .doOnError(error -> attempt.abandon()).doOnCancel(attempt::abandon);
         });
+    }
+
+    private static <T> Mono<T> withAdaptiveConcurrency(final ServerWebExchange exchange, final Supplier<Mono<T>> attemptCall) {
+        AdaptiveConcurrencyRegistry.RuleBinding binding = exchange.getAttribute(AdaptiveConcurrencyPermit.BINDING_ATTRIBUTE);
+        if (Objects.isNull(binding)) {
+            return attemptCall.get();
+        }
+        return Mono.defer(() -> {
+            HttpRouteDeadline request = exchange.getAttribute(HttpRouteDeadline.REQUEST);
+            if (Objects.nonNull(request) && request.expired()) {
+                return Mono.error(HttpRouteDeadline.gatewayTimeout(null));
+            }
+            boolean halfOpenProbe = Boolean.TRUE.equals(exchange.getAttribute(UpstreamCircuitBreaker.HALF_OPEN_PROBE));
+            AdaptiveConcurrencyConfig.Mode effectiveMode = halfOpenProbe ? AdaptiveConcurrencyConfig.Mode.OBSERVE : binding.mode();
+            AdaptiveConcurrencyPermit permit = binding.limiter().tryAcquire(effectiveMode);
+            if (Objects.isNull(permit)) {
+                exchange.getAttributes().put(AdaptiveConcurrencyPermit.REJECTED_ATTRIBUTE, Boolean.TRUE);
+                return Mono.error(new AdaptiveConcurrencyRejectedException(binding.groupKey(), binding.rejectStatusCode()));
+            }
+            installAttemptPermit(exchange, permit);
+            AtomicBoolean headersArrived = new AtomicBoolean(false);
+            return attemptCall.get()
+                    .doOnNext(ignored -> {
+                        headersArrived.set(true);
+                        recordHeaderOutcome(exchange, permit);
+                    })
+                    .doOnError(err -> recordAttemptError(exchange, permit, err))
+                    .doOnCancel(() -> {
+                        if (!headersArrived.get()) {
+                            permit.ignoreSample();
+                            releaseIfCurrent(exchange, permit);
+                        }
+                    });
+        });
+    }
+
+    private static void installAttemptPermit(final ServerWebExchange exchange, final AdaptiveConcurrencyPermit permit) {
+        Object previous = exchange.getAttributes().put(AdaptiveConcurrencyPermit.ATTRIBUTE, permit);
+        if (previous instanceof AdaptiveConcurrencyPermit oldPermit && oldPermit != permit) {
+            oldPermit.release();
+        }
+    }
+
+    private static void recordHeaderOutcome(final ServerWebExchange exchange, final AdaptiveConcurrencyPermit permit) {
+        MediaType contentType = resolveResponseContentType(exchange);
+        if (isStreamingMediaType(contentType)) {
+            permit.ignoreSample();
+            releaseIfCurrent(exchange, permit);
+            return;
+        }
+        HttpStatusCode status = exchange.getResponse().getStatusCode();
+        if (Objects.nonNull(status) && isOverloadStatus(status)) {
+            permit.recordDrop();
+        } else if (Objects.nonNull(status) && status.is4xxClientError()) {
+            permit.ignoreSample();
+        } else {
+            permit.captureHeaderSuccess();
+        }
+    }
+
+    private static MediaType resolveResponseContentType(final ServerWebExchange exchange) {
+        MediaType contentType = exchange.getResponse().getHeaders().getContentType();
+        if (Objects.nonNull(contentType)) {
+            return contentType;
+        }
+        String raw = exchange.getAttribute(Constants.ORIGINAL_RESPONSE_CONTENT_TYPE_ATTR);
+        if (StringUtils.isBlank(raw)) {
+            return null;
+        }
+        try {
+            return MediaType.parseMediaType(raw);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private static void recordAttemptError(final ServerWebExchange exchange,
+                                           final AdaptiveConcurrencyPermit permit,
+                                           final Throwable error) {
+        if (isUpstreamFailure(error)) {
+            permit.recordDrop();
+        } else {
+            permit.ignoreSample();
+        }
+        releaseIfCurrent(exchange, permit);
+    }
+
+    private static boolean isOverloadStatus(final HttpStatusCode status) {
+        return status.is5xxServerError() || status.value() == AdaptiveConcurrencyConfig.TOO_MANY_REQUESTS_STATUS_CODE;
+    }
+
+    private static boolean isUpstreamFailure(final Throwable error) {
+        for (Throwable cause : ExceptionUtils.getThrowableList(error)) {
+            if (cause instanceof AdaptiveConcurrencyRejectedException
+                    || cause instanceof DataBufferLimitException
+                    || cause instanceof ResponseStatusException) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isStreamingMediaType(final MediaType contentType) {
+        if (Objects.isNull(contentType)) {
+            return false;
+        }
+        return isExactMediaType(contentType, MediaType.TEXT_EVENT_STREAM)
+                || isExactMediaType(contentType, MediaType.APPLICATION_NDJSON);
+    }
+
+    private static boolean isExactMediaType(final MediaType candidate, final MediaType target) {
+        if (Objects.isNull(candidate) || candidate.isWildcardType() || candidate.isWildcardSubtype()) {
+            return false;
+        }
+        return target.getType().equalsIgnoreCase(candidate.getType())
+                && target.getSubtype().equalsIgnoreCase(candidate.getSubtype());
+    }
+
+    private static void releaseIfCurrent(final ServerWebExchange exchange, final AdaptiveConcurrencyPermit permit) {
+        exchange.getAttributes().remove(AdaptiveConcurrencyPermit.ATTRIBUTE, permit);
+        permit.release();
+    }
+
+    private static void finalizeFallbackSuccess(final ServerWebExchange exchange) {
+        Object removed = exchange.getAttributes().remove(AdaptiveConcurrencyPermit.ATTRIBUTE);
+        if (removed instanceof AdaptiveConcurrencyPermit permit && !permit.isBodyOwned()) {
+            permit.completeBody();
+        }
+    }
+
+    private static void finalizeFallbackError(final ServerWebExchange exchange, final Throwable error) {
+        Object removed = exchange.getAttributes().remove(AdaptiveConcurrencyPermit.ATTRIBUTE);
+        if (removed instanceof AdaptiveConcurrencyPermit permit && !permit.isBodyOwned()) {
+            if (isUpstreamFailure(error) || isDeadlineExpired(exchange)) {
+                permit.failBody();
+            } else {
+                permit.cancelBody();
+            }
+        }
+    }
+
+    private static boolean isDeadlineExpired(final ServerWebExchange exchange) {
+        HttpRouteDeadline attempt = exchange.getAttribute(HttpRouteDeadline.ATTEMPT);
+        HttpRouteDeadline request = exchange.getAttribute(HttpRouteDeadline.REQUEST);
+        return (Objects.nonNull(attempt) && attempt.expired())
+                || (Objects.nonNull(request) && request.expired());
+    }
+
+    private static void cancelFallbackPermit(final ServerWebExchange exchange) {
+        Object removed = exchange.getAttributes().remove(AdaptiveConcurrencyPermit.ATTRIBUTE);
+        if (removed instanceof AdaptiveConcurrencyPermit permit && !permit.isBodyOwned()) {
+            permit.cancelBody();
+        }
+    }
+
+    private static Mono<Void> writeConcurrencyRejected(final ServerWebExchange exchange,
+                                                       final AdaptiveConcurrencyRejectedException ex) {
+        HttpStatus status = HttpStatus.resolve(ex.getStatusCode());
+        HttpStatus effective = Objects.nonNull(status) ? status : HttpStatus.SERVICE_UNAVAILABLE;
+        exchange.getResponse().setStatusCode(effective);
+        Object error = ShenyuResultWrap.error(exchange, effective.value(),
+                "Upstream adaptive concurrency limit exceeded, please try again later!", null);
+        return WebFluxResultUtils.result(exchange, error);
     }
 
     private static Throwable mapUpstreamTimeout(final Throwable throwable) {

@@ -17,13 +17,13 @@
 
 package org.apache.shenyu.common.dto.convert.rule.concurrency;
 
-import com.google.gson.JsonElement;
-import com.google.gson.JsonParser;
-import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shenyu.common.dto.convert.rule.canary.CanaryConfigValidator;
+import org.apache.shenyu.common.dto.convert.rule.impl.DivideRuleHandle;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -33,19 +33,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public final class AdaptiveConcurrencyConfigValidatorTest {
 
     @Test
-    void testNullAndJsonNullAreAccepted() {
-        AdaptiveConcurrencyConfigValidator.validateJson(null);
-        AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("null"));
-        AdaptiveConcurrencyConfigValidator.validate(null);
+    void testAbsentSectionPreservesLegacyHandle() {
+        DivideRuleHandle handle = CanaryConfigValidator.parseHandle("{\"retry\":2}");
+        assertNull(handle.getAdaptiveConcurrency());
     }
 
     @Test
     void testValidObserveAndEnforceConfigurations() {
-        String json = "{\"mode\":\"OBSERVE\",\"group\":\"orders-api\","
+        String json = "{\"retry\":1,\"adaptiveConcurrency\":{\"mode\":\"OBSERVE\",\"group\":\"orders-api\","
                 + "\"minLimit\":5,\"maxLimit\":100,\"initialLimit\":25,\"samplingIntervalMillis\":500,"
                 + "\"minSamples\":10,\"probeIntervalWindows\":0,\"alpha\":2,\"beta\":5,\"backoffRatio\":0.75,"
-                + "\"dropRatioThreshold\":0.1,\"rejectStatusCode\":429}";
-        AdaptiveConcurrencyConfig config = parseAndValidate(json);
+                + "\"dropRatioThreshold\":0.1,\"rejectStatusCode\":429}}";
+        DivideRuleHandle handle = CanaryConfigValidator.parseHandle(json);
+        AdaptiveConcurrencyConfig config = handle.getAdaptiveConcurrency();
+        AdaptiveConcurrencyConfigValidator.validate(config);
         assertEquals(AdaptiveConcurrencyConfig.Mode.OBSERVE, config.resolveMode());
         assertEquals("orders-api", config.getGroup());
         assertEquals(5, config.getMinLimit());
@@ -58,61 +59,62 @@ public final class AdaptiveConcurrencyConfigValidatorTest {
 
     @Test
     void testDisabledConfigSkipsSemanticValidation() {
-        AdaptiveConcurrencyConfig config = parseAndValidate("{\"mode\":\"DISABLED\",\"minLimit\":0,\"maxLimit\":0}");
-        assertFalse(config.isUsable());
+        String json = "{\"adaptiveConcurrency\":{\"mode\":\"DISABLED\",\"minLimit\":0,\"maxLimit\":0}}";
+        DivideRuleHandle handle = CanaryConfigValidator.parseHandle(json);
+        AdaptiveConcurrencyConfigValidator.validate(handle.getAdaptiveConcurrency());
+        assertFalse(handle.getAdaptiveConcurrency().isUsable());
     }
 
     @Test
     void testRejectsInvalidJsonTypesBeforeCoercion() {
         assertThrows(IllegalArgumentException.class,
-                () -> AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("\"invalid\"")));
+                () -> CanaryConfigValidator.parseHandle("{\"adaptiveConcurrency\":\"invalid\"}"));
         assertThrows(IllegalArgumentException.class,
-                () -> AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("{\"minLimit\":\"10\"}")));
+                () -> CanaryConfigValidator.parseHandle("{\"adaptiveConcurrency\":{\"minLimit\":\"10\"}}"));
         assertThrows(IllegalArgumentException.class,
-                () -> AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("{\"minLimit\":1.5}")));
+                () -> CanaryConfigValidator.parseHandle("{\"adaptiveConcurrency\":{\"minLimit\":1.5}}"));
         assertThrows(IllegalArgumentException.class,
-                () -> AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("{\"probeIntervalWindows\":\"300\"}")));
+                () -> CanaryConfigValidator.parseHandle("{\"adaptiveConcurrency\":{\"probeIntervalWindows\":\"300\"}}"));
         assertThrows(IllegalArgumentException.class,
-                () -> AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("{\"probeIntervalWindows\":300.5}")));
+                () -> CanaryConfigValidator.parseHandle("{\"adaptiveConcurrency\":{\"probeIntervalWindows\":300.5}}"));
         assertThrows(IllegalArgumentException.class,
-                () -> AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("{\"backoffRatio\":\"0.8\"}")));
+                () -> CanaryConfigValidator.parseHandle("{\"adaptiveConcurrency\":{\"backoffRatio\":\"0.8\"}}"));
         assertThrows(IllegalArgumentException.class,
-                () -> AdaptiveConcurrencyConfigValidator.validateJson(JsonParser.parseString("{\"mode\":123}")));
+                () -> CanaryConfigValidator.parseHandle("{\"adaptiveConcurrency\":{\"mode\":123}}"));
     }
 
     @Test
     void testRejectsInvalidSemanticValues() {
-        assertThrows(IllegalArgumentException.class, () -> parseAndValidate("{\"mode\":\"INVALID\"}"));
-        assertThrows(IllegalArgumentException.class, () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"minLimit\":0}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"minLimit\":20,\"maxLimit\":10}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"minLimit\":10,\"maxLimit\":20,\"initialLimit\":25}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"samplingIntervalMillis\":50}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"probeIntervalWindows\":-1}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"probeIntervalWindows\":100001}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"alpha\":6,\"beta\":3}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"backoffRatio\":1.0}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"dropRatioThreshold\":0.0}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"rejectStatusCode\":500}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"group\":\"bad group!\"}"));
-        assertThrows(IllegalArgumentException.class,
-                () -> parseAndValidate("{\"mode\":\"ENFORCE\",\"group\":\"__overflow__\"}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"INVALID\"}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"minLimit\":0}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"minLimit\":20,\"maxLimit\":10}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"minLimit\":10,\"maxLimit\":20,\"initialLimit\":25}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"samplingIntervalMillis\":50}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"probeIntervalWindows\":-1}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"probeIntervalWindows\":100001}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"alpha\":6,\"beta\":3}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"backoffRatio\":1.0}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"dropRatioThreshold\":0.0}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"rejectStatusCode\":500}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"group\":\"bad group!\"}}"));
+        assertThrows(IllegalArgumentException.class, () -> validateJson(
+                "{\"adaptiveConcurrency\":{\"mode\":\"ENFORCE\",\"group\":\"__overflow__\"}}"));
     }
 
-    private static AdaptiveConcurrencyConfig parseAndValidate(final String json) {
-        JsonElement element = JsonParser.parseString(json);
-        AdaptiveConcurrencyConfigValidator.validateJson(element);
-        AdaptiveConcurrencyConfig config = GsonUtils.getInstance().fromJson(element, AdaptiveConcurrencyConfig.class);
-        AdaptiveConcurrencyConfigValidator.validate(config);
-        return config;
+    private static void validateJson(final String json) {
+        DivideRuleHandle handle = CanaryConfigValidator.parseHandle(json);
+        AdaptiveConcurrencyConfigValidator.validate(handle.getAdaptiveConcurrency());
     }
 }

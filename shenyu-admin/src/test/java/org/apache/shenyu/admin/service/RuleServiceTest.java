@@ -956,6 +956,42 @@ public final class RuleServiceTest {
         }
     }
 
+    @Test
+    public void testInvalidAdaptiveConcurrencyIsRejectedBeforeWrite() {
+        configureDivideSelector();
+        RuleDTO dto = buildRuleDTO("");
+        dto.setHandle(adaptiveHandle("{\"mode\":\"ENFORCE\",\"minLimit\":20,\"maxLimit\":10}"));
+        assertThrows(ShenyuAdminException.class, () -> ruleService.createOrUpdate(dto));
+        verify(ruleMapper, never()).insertSelective(any());
+    }
+
+    @Test
+    public void testValidAdaptiveConcurrencyIsSavedUnchanged() {
+        configureDivideSelector();
+        RuleDTO dto = buildRuleDTO("");
+        dto.setHandle(adaptiveHandle("{\"mode\":\"OBSERVE\",\"group\":\"orders\",\"minLimit\":4,\"maxLimit\":64,\"initialLimit\":16}"));
+        given(ruleMapper.insertSelective(any())).willReturn(1);
+        try (MockedStatic<JwtUtils> jwt = mockStatic(JwtUtils.class)) {
+            jwt.when(JwtUtils::getUserInfo).thenReturn(UserInfo.builder().userId("1").userName("admin").build());
+            assertEquals(1, ruleService.createOrUpdate(dto));
+        }
+        ArgumentCaptor<RuleDO> saved = ArgumentCaptor.forClass(RuleDO.class);
+        verify(ruleMapper).insertSelective(saved.capture());
+        assertEquals(dto.getHandle(), saved.getValue().getHandle());
+    }
+
+    @Test
+    public void testDisabledAdaptiveConcurrencyIsNotRejected() {
+        configureDivideSelector();
+        RuleDTO dto = buildRuleDTO("");
+        dto.setHandle(adaptiveHandle("{\"mode\":\"DISABLED\",\"minLimit\":0,\"maxLimit\":0}"));
+        given(ruleMapper.insertSelective(any())).willReturn(1);
+        try (MockedStatic<JwtUtils> jwt = mockStatic(JwtUtils.class)) {
+            jwt.when(JwtUtils::getUserInfo).thenReturn(UserInfo.builder().userId("1").userName("admin").build());
+            assertEquals(1, ruleService.createOrUpdate(dto));
+        }
+    }
+
     private ShenyuDictDO dictionary(final String value, final boolean enabled) {
         ShenyuDictDO dict = new ShenyuDictDO();
         dict.setDictValue(value);
@@ -976,6 +1012,13 @@ public final class RuleServiceTest {
         JsonObject handle = new JsonObject();
         handle.addProperty("timeout", 5000);
         handle.add("sticky", JsonParser.parseString(patch));
+        return handle.toString();
+    }
+
+    private String adaptiveHandle(final String patch) {
+        JsonObject handle = new JsonObject();
+        handle.addProperty("timeout", 5000);
+        handle.add("adaptiveConcurrency", JsonParser.parseString(patch));
         return handle.toString();
     }
 

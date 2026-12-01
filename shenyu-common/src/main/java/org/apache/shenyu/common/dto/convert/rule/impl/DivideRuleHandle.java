@@ -20,6 +20,7 @@ package org.apache.shenyu.common.dto.convert.rule.impl;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.convert.rule.RuleHandle;
 import org.apache.shenyu.common.dto.convert.rule.canary.CanaryConfig;
+import org.apache.shenyu.common.dto.convert.rule.concurrency.AdaptiveConcurrencyConfig;
 import org.apache.shenyu.common.dto.convert.rule.sticky.StickySessionConfig;
 import org.apache.shenyu.common.enums.HttpRetryBackoffSpecEnum;
 import org.apache.shenyu.common.enums.LoadBalanceEnum;
@@ -88,6 +89,11 @@ public class DivideRuleHandle implements RuleHandle {
     private String poolGroup;
 
     private boolean preserveRawQuery;
+
+    /**
+     * Optional latency-based adaptive upstream concurrency control configuration.
+     */
+    private AdaptiveConcurrencyConfig adaptiveConcurrency;
 
     /**
      * Returns whether the upstream URI keeps the request's raw query.
@@ -303,6 +309,24 @@ public class DivideRuleHandle implements RuleHandle {
         this.retryBackOffSpec = retryBackOffSpec;
     }
 
+    /**
+     * Gets the optional adaptive upstream concurrency configuration.
+     *
+     * @return the adaptive concurrency configuration, or null when disabled
+     */
+    public AdaptiveConcurrencyConfig getAdaptiveConcurrency() {
+        return adaptiveConcurrency;
+    }
+
+    /**
+     * Sets the optional adaptive upstream concurrency configuration.
+     *
+     * @param adaptiveConcurrency the adaptive concurrency configuration
+     */
+    public void setAdaptiveConcurrency(final AdaptiveConcurrencyConfig adaptiveConcurrency) {
+        this.adaptiveConcurrency = adaptiveConcurrency;
+    }
+
     @Override
     public boolean equals(final Object o) {
         if (this == o) {
@@ -317,13 +341,14 @@ public class DivideRuleHandle implements RuleHandle {
                 && Objects.equals(requestTimeout, that.requestTimeout) && Objects.equals(retryStrategy, that.retryStrategy)
                 && Objects.equals(retryBackOffSpec, that.retryBackOffSpec) && Objects.equals(canary, that.canary)
                 && Objects.equals(sticky, that.sticky) && Objects.equals(poolGroup, that.poolGroup)
-                && preserveRawQuery == that.preserveRawQuery;
+                && preserveRawQuery == that.preserveRawQuery
+                && Objects.equals(adaptiveConcurrency, that.adaptiveConcurrency);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(loadBalance, retryStrategy, retryBackOffSpec, retry, timeout, requestTimeout,
-                headerMaxSize, requestMaxSize, canary, sticky, poolGroup, preserveRawQuery);
+                headerMaxSize, requestMaxSize, canary, sticky, poolGroup, preserveRawQuery, adaptiveConcurrency);
     }
 
     @Override
@@ -357,6 +382,8 @@ public class DivideRuleHandle implements RuleHandle {
                 + '\''
                 + ", preserveRawQuery="
                 + preserveRawQuery
+                + ", adaptiveConcurrency="
+                + adaptiveConcurrency
                 + '}';
     }
 }

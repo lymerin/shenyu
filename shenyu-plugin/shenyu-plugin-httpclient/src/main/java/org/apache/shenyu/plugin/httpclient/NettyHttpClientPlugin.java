@@ -25,6 +25,7 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.enums.UniqueHeaderEnum;
 import org.apache.shenyu.plugin.api.utils.HttpRouteDeadline;
 import org.apache.shenyu.plugin.api.utils.HttpRouteResponseHeaders;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyPermit;
 import org.apache.shenyu.plugin.httpclient.config.UpstreamPoolGroupRegistry;
 import org.apache.shenyu.plugin.httpclient.exception.ShenyuUpstreamStatusException;
 import org.slf4j.Logger;
@@ -111,6 +112,13 @@ public class NettyHttpClientPlugin extends AbstractHttpClientPlugin<HttpClientRe
         return poolGroups.httpClientFor(group);
     }
 
+    private static void markTransportStart(final ServerWebExchange exchange) {
+        AdaptiveConcurrencyPermit permit = exchange.getAttribute(AdaptiveConcurrencyPermit.ATTRIBUTE);
+        if (Objects.nonNull(permit)) {
+            permit.markTransportStart();
+        }
+    }
+
     @Override
     protected Mono<HttpClientResponse> doRequest(final ServerWebExchange exchange, final String httpMethod,
                                                  final URI uri, final Flux<DataBuffer> body) {
@@ -140,6 +148,7 @@ public class NettyHttpClientPlugin extends AbstractHttpClientPlugin<HttpClientRe
             this.injectTraceContext(exchange, new NettyHttpHeadersTraceContextCarrier(headers));
         }).request(HttpMethod.valueOf(httpMethod)).uri(uri.toASCIIString())
                 .send((req, nettyOutbound) -> {
+                    markTransportStart(exchange);
                     // Do not send a request body for GET/HEAD. Otherwise Reactor Netty may add
                     // Transfer-Encoding: chunked and cause compatibility issues with some upstream servers.
                     if (isRequestBodyRequired(httpMethod)) {

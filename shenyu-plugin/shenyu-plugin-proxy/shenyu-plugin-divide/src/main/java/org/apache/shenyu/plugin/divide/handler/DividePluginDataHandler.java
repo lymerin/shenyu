@@ -29,6 +29,7 @@ import org.apache.shenyu.loadbalancer.cache.UpstreamCacheManager;
 import org.apache.shenyu.plugin.base.cache.CommonHandleCache;
 import org.apache.shenyu.plugin.base.cache.DivideEligibilityEvidence;
 import org.apache.shenyu.plugin.base.cache.MetaDataCache;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyRegistry;
 import org.apache.shenyu.plugin.base.condition.data.ParameterDataFactory;
 import org.apache.shenyu.plugin.base.condition.judge.PredicateJudgeFactory;
 import org.apache.shenyu.plugin.base.handler.PluginDataHandler;
@@ -98,6 +99,7 @@ public class DividePluginDataHandler implements PluginDataHandler {
             evidence.apply(null, selector, List.of(), () -> UpstreamCacheManager.getInstance().removeByKey(selector));
         }
         MetaDataCache.getInstance().clean();
+        AdaptiveConcurrencyRegistry.getInstance().unbindSelector(selectorData.getId());
         CACHED_HANDLE.get().removeHandle(CacheKeyUtils.INST.getKey(selectorData.getId(), Constants.DEFAULT_RULE));
     }
 
@@ -116,6 +118,7 @@ public class DividePluginDataHandler implements PluginDataHandler {
             } else {
                 UpstreamCacheManager.getInstance().unregisterLabelSubsets(ruleData.getSelectorId(), key);
             }
+            AdaptiveConcurrencyRegistry.getInstance().bindRule(key, ruleData.getSelectorId(), divideRuleHandle.getAdaptiveConcurrency());
             CACHED_HANDLE.get().cachedHandle(key, divideRuleHandle);
             // the update is also need to clean, but there is no way to
             // distinguish between crate and update, so it is always clean
@@ -127,6 +130,7 @@ public class DividePluginDataHandler implements PluginDataHandler {
     public void removeRule(final RuleData ruleData) {
         String key = CacheKeyUtils.INST.getKey(ruleData);
         UpstreamCacheManager.getInstance().unregisterLabelSubsets(ruleData.getSelectorId(), key);
+        AdaptiveConcurrencyRegistry.getInstance().unbindRule(key);
         CACHED_HANDLE.get().removeHandle(key);
         MetaDataCache.getInstance().clean();
     }

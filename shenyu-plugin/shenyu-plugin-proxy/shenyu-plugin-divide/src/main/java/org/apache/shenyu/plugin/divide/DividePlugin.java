@@ -46,6 +46,8 @@ import org.apache.shenyu.plugin.api.utils.RequestUrlUtils;
 import org.apache.shenyu.plugin.api.utils.WebFluxResultUtils;
 import org.apache.shenyu.plugin.base.AbstractShenyuPlugin;
 import org.apache.shenyu.plugin.base.circuitbreaker.UpstreamCircuitBreaker;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyPermit;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyRegistry;
 import org.apache.shenyu.plugin.base.utils.CacheKeyUtils;
 import org.apache.shenyu.plugin.base.utils.LoadbalancerUtils;
 import org.apache.shenyu.plugin.base.utils.UpstreamAttemptOwner;
@@ -94,6 +96,16 @@ public class DividePlugin extends AbstractShenyuPlugin {
     private static final String SHORTEST_RESPONSE = "shortestResponse";
 
     private static final String ADAPTIVE = "adaptive";
+
+    private static final RuntimeException INITIAL_UPSTREAM_FAILED_SIGNAL = new RuntimeException("initial upstream failed") {
+
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public Throwable fillInStackTrace() {
+            return this;
+        }
+    };
 
     private final CanaryDecisionService canaryDecisionService;
 
@@ -144,6 +156,10 @@ public class DividePlugin extends AbstractShenyuPlugin {
         exchange.getAttributes().remove(UpstreamAttemptOwner.ATTRIBUTE);
         exchange.getAttributes().remove(Constants.SHENYU_CANARY_CONTEXT);
         exchange.getAttributes().remove(Constants.HTTP_POOL_GROUP);
+        exchange.getAttributes().remove(AdaptiveConcurrencyPermit.BINDING_ATTRIBUTE);
+        exchange.getAttributes().remove(AdaptiveConcurrencyPermit.ATTRIBUTE);
+        exchange.getAttributes().remove(AdaptiveConcurrencyPermit.REJECTED_ATTRIBUTE);
+        exchange.getAttributes().remove(AdaptiveConcurrencyPermit.INITIAL_UPSTREAM_FAILED_ATTRIBUTE);
         ShenyuContext shenyuContext = exchange.getAttribute(Constants.CONTEXT);
         Objects.requireNonNull(shenyuContext);
         final ServerWebExchange effectiveExchange = limitChunkedRequestBody(exchange, ruleHandle);
@@ -284,6 +300,7 @@ public class DividePlugin extends AbstractShenyuPlugin {
         if (StringUtils.isNotEmpty(ruleHandle.getPoolGroup())) {
             exchange.getAttributes().put(Constants.HTTP_POOL_GROUP, ruleHandle.getPoolGroup());
         }
+        attachAdaptiveConcurrencyBinding(exchange, rule);
         CanaryContext observation = exchange.getAttribute(Constants.SHENYU_CANARY_CONTEXT);
         if (Objects.nonNull(observation)) {
             observation.setActualPartition(Objects.nonNull(observation.getFallbackReason()) ? CanaryDecision.STABLE.getName() : observation.getIntendedPartition());
@@ -291,6 +308,14 @@ public class DividePlugin extends AbstractShenyuPlugin {
         }
         return forwardWithCircuitBreaker(exchange, chain, ruleHandle, candidates.getBreakerKey(upstream), upstream,
                 attemptOwner, candidates.isProbe());
+    }
+
+    private void attachAdaptiveConcurrencyBinding(final ServerWebExchange exchange, final RuleData rule) {
+        AdaptiveConcurrencyRegistry.RuleBinding binding =
+                AdaptiveConcurrencyRegistry.getInstance().findBinding(CacheKeyUtils.INST.getKey(rule));
+        if (Objects.nonNull(binding)) {
+            exchange.getAttributes().put(AdaptiveConcurrencyPermit.BINDING_ATTRIBUTE, binding);
+        }
     }
 
     /**
@@ -423,7 +448,20 @@ public class DividePlugin extends AbstractShenyuPlugin {
             // release runs when the response body is done, errors or is cancelled (#8158)
             response = response.doFinally(signalType -> attemptOwner.releaseCurrent());
         }
-        return probe ? response : UpstreamCircuitBreaker.recordOutcome(response, breakerKey);
+        if (probe) {
+            return response;
+        }
+        Mono<Void> outcomeSource = response.then(Mono.defer(() -> {
+            if (Boolean.TRUE.equals(exchange.getAttribute(AdaptiveConcurrencyPermit.REJECTED_ATTRIBUTE))
+                    && Boolean.TRUE.equals(exchange.getAttribute(AdaptiveConcurrencyPermit.INITIAL_UPSTREAM_FAILED_ATTRIBUTE))) {
+                return Mono.error(INITIAL_UPSTREAM_FAILED_SIGNAL);
+            }
+            return Mono.empty();
+        }));
+        return UpstreamCircuitBreaker.recordOutcome(outcomeSource, breakerKey,
+                () -> !Boolean.TRUE.equals(exchange.getAttribute(AdaptiveConcurrencyPermit.REJECTED_ATTRIBUTE))
+                        || Boolean.TRUE.equals(exchange.getAttribute(AdaptiveConcurrencyPermit.INITIAL_UPSTREAM_FAILED_ATTRIBUTE)))
+                .onErrorComplete(err -> err == INITIAL_UPSTREAM_FAILED_SIGNAL);
     }
 
     /**
@@ -444,7 +482,12 @@ public class DividePlugin extends AbstractShenyuPlugin {
             return;
         }
         AdaptiveOutcome outcome;
-        if (SignalType.ON_ERROR.equals(signalType)) {
+        if (Boolean.TRUE.equals(exchange.getAttribute(AdaptiveConcurrencyPermit.REJECTED_ATTRIBUTE))) {
+            if (!Boolean.TRUE.equals(exchange.getAttribute(AdaptiveConcurrencyPermit.INITIAL_UPSTREAM_FAILED_ATTRIBUTE))) {
+                return;
+            }
+            outcome = AdaptiveOutcome.TRANSPORT_ERROR;
+        } else if (SignalType.ON_ERROR.equals(signalType)) {
             outcome = AdaptiveOutcome.TRANSPORT_ERROR;
         } else {
             HttpStatusCode status = exchange.getResponse().getStatusCode();
