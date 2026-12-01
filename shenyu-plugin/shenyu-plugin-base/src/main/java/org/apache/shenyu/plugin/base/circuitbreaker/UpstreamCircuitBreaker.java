@@ -18,6 +18,7 @@
 package org.apache.shenyu.plugin.base.circuitbreaker;
 
 import org.apache.shenyu.loadbalancer.entity.Upstream;
+import org.apache.shenyu.plugin.base.concurrency.AdaptiveConcurrencyRejectedException;
 import reactor.core.publisher.Mono;
 import reactor.core.publisher.SignalType;
 
@@ -28,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
 /**
@@ -266,10 +268,11 @@ public final class UpstreamCircuitBreaker {
     }
 
     private static boolean isLocalReject(final Throwable error) {
-        // classified by the explicit marker type, not by status: a 408 mapped by the
+        // classified by explicit marker types, not by status: a 408 mapped by the
         // retry strategy from an exhausted upstream timeout is an upstream failure and
         // must keep counting toward the breaker
-        return error instanceof ShenyuLocalRejectException;
+        return error instanceof ShenyuLocalRejectException
+                || error instanceof AdaptiveConcurrencyRejectedException;
     }
 
     /**
@@ -281,34 +284,30 @@ public final class UpstreamCircuitBreaker {
      * @return the wrapped call
      */
     public <T> Mono<T> trackOutcome(final Mono<T> source, final String key) {
+        return trackOutcome(source, key, () -> true);
+    }
+
+    /**
+     * Record the ordinary request outcome against this breaker's state only when
+     * {@code shouldRecord} holds and the terminal error is not a local rejection.
+     *
+     * @param <T> source element type
+     * @param source the upstream call
+     * @param key the breaker key
+     * @param shouldRecord predicate evaluated at termination; false skips recording
+     * @return the wrapped call
+     */
+    public <T> Mono<T> trackOutcome(final Mono<T> source, final String key, final BooleanSupplier shouldRecord) {
         return Mono.defer(() -> {
             CircuitBreakerState initial = breakers.get(key);
             long generation = Objects.isNull(initial) ? 0 : initial.getGeneration();
-            // a client-caused 4xx (e.g. the gateway's own request-body limit) is not an
-            // upstream failure; counting it would open the breaker for a healthy backend,
-            // so classify the terminal error before the outcome reaches the state machine
+            // gateway-local rejections (e.g. request-body limit or adaptive concurrency shedding)
+            // are not upstream outcomes; classify the terminal error before the state machine
             final AtomicBoolean localReject = new AtomicBoolean(false);
-            return source.doOnError(error -> localReject.set(isLocalReject(error)))
-                    .doFinally(signal -> {
-                        if (signal != SignalType.ON_COMPLETE && signal != SignalType.ON_ERROR) {
-                            return;
-                        }
-                        if (localReject.get()) {
-                            return;
-                        }
-                        CircuitBreakerState current = breakers.get(key);
-                        if (Objects.isNull(initial)) {
-                            if (Objects.isNull(current) && signal == SignalType.ON_ERROR) {
-                                current = breakers.computeIfAbsent(key,
-                                        ignored -> new CircuitBreakerState(failureThreshold, halfOpenWaitMillis));
-                            }
-                        } else if (current != initial) {
-                            return;
-                        }
-                        if (Objects.nonNull(current)) {
-                            current.recordOrdinaryOutcome(generation, signal);
-                        }
-                    });
+            return source
+                    .doOnError(error -> localReject.set(isLocalReject(error)))
+                    .doFinally(signal -> finishOrdinaryOutcome(initial, key, generation, signal,
+                            localReject.get() || !shouldRecord.getAsBoolean()));
         });
     }
 
@@ -323,6 +322,20 @@ public final class UpstreamCircuitBreaker {
      */
     public static <T> Mono<T> recordOutcome(final Mono<T> source, final String key) {
         return INSTANCE.trackOutcome(source, key);
+    }
+
+    /**
+     * Wrap a forwarded {@link Mono} so that its terminal signal is recorded as a success or
+     * failure only when {@code shouldRecord} holds and the error is not a local concurrency rejection.
+     *
+     * @param <T> the element type of the source mono
+     * @param source the mono executing the upstream call
+     * @param key the breaker key
+     * @param shouldRecord predicate evaluated at termination; false skips both success and failure recording
+     * @return the wrapped mono with outcome recording attached
+     */
+    public static <T> Mono<T> recordOutcome(final Mono<T> source, final String key, final BooleanSupplier shouldRecord) {
+        return INSTANCE.trackOutcome(source, key, shouldRecord);
     }
 
     /**
@@ -344,6 +357,26 @@ public final class UpstreamCircuitBreaker {
         }
         synchronized (state) {
             return INSTANCE.new HalfOpenProbe(key, state, state.generation).recordOutcome(source);
+        }
+    }
+
+    private void finishOrdinaryOutcome(final CircuitBreakerState initial, final String key,
+                                       final long generation, final SignalType signal,
+                                       final boolean skip) {
+        if (skip || (signal != SignalType.ON_COMPLETE && signal != SignalType.ON_ERROR)) {
+            return;
+        }
+        CircuitBreakerState current = breakers.get(key);
+        if (Objects.isNull(initial)) {
+            if (Objects.isNull(current) && signal == SignalType.ON_ERROR) {
+                current = breakers.computeIfAbsent(key,
+                        ignored -> new CircuitBreakerState(failureThreshold, halfOpenWaitMillis));
+            }
+        } else if (current != initial) {
+            return;
+        }
+        if (Objects.nonNull(current)) {
+            current.recordOrdinaryOutcome(generation, signal);
         }
     }
 
