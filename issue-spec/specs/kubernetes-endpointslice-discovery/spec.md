@@ -47,5 +47,24 @@ Gateway API backend discovery MUST resolve Service endpoints through `discovery.
 - **WHEN** endpoints report `ready`, `serving`, and `terminating` conditions or equivalent refreshes occur
 - **THEN** new traffic targets only `routable` endpoints, `terminating && serving` emits `draining=true`, non-routable non-draining endpoints emit `notReady=true`, and equivalent refreshes cause zero downstream writes
 
+### Requirement: Scale to large multi-slice Services with zero-churn relists and end-to-end rolling-update isolation
+
+EndpointSlice discovery MUST handle large Services (1,000-5,000 endpoints across 10-50 slices) using bounded per-Service secondary-index lookups, emit zero downstream writes on equivalent slice resplits or full Informer relists, and preserve Pod draining/eviction/IP-reuse isolation end-to-end across both Gateway API and Ingress paths.
+
+#### Scenario: Large multi-slice aggregation and multi-Service isolation
+
+- **WHEN** a cluster holds 1,000-5,000 endpoints across 10-50 `EndpointSlice` objects or 50 distinct Services
+- **THEN** aggregation resolves the target Service deterministically (including dual-stack IPv4/IPv6 and per-slice named ports) and single-slice updates notify and affect only the owning Service
+
+#### Scenario: Slice resplit and full Informer relist cause zero downstream churn
+
+- **WHEN** an equivalent 1,000-5,000 endpoint set is resplit across a different slice layout or reloaded via a full Informer relist
+- **THEN** `ShenyuCacheRepository` observes an identical canonical snapshot and performs zero downstream subscriber writes
+
+#### Scenario: End-to-end rolling update across Gateway API and Ingress
+
+- **WHEN** a Pod transitions through `ready` -> `draining` (`terminating && serving`) -> `notReady` (`terminating && !serving`) -> removed -> replacement Pod reusing the same `IP:port` with a new `targetRef.uid` -> scale to zero
+- **THEN** new traffic excludes draining/not-ready endpoints without affecting sibling Pods, removed endpoints are evicted cleanly, the replacement Pod starts with an isolated circuit-breaker key, and scale-to-zero clears routes only after informer sync
+
 Source SPEC comments:
 - https://github.com/apache/shenyu/issues/8793#issuecomment-7283599393
