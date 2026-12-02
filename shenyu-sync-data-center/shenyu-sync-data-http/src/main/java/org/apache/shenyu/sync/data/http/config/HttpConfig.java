@@ -43,6 +43,11 @@ public class HttpConfig {
     private String aesSecretIv;
 
     /**
+     * Opt in to advertising {@code X-Shenyu-Discovery-Payload: compact-v1} on HTTP sync requests.
+     */
+    private boolean compactDiscoveryPayload;
+
+    /**
      * get aesSecretKey.
      * @return  aesSecretKey
      */
@@ -198,6 +203,24 @@ public class HttpConfig {
      */
     public void setWriteTimeout(final Integer writeTimeout) {
         this.writeTimeout = writeTimeout;
+    }
+
+    /**
+     * Whether HTTP sync advertises compact Discovery payload capability.
+     *
+     * @return true when compact Discovery capability is enabled
+     */
+    public boolean isCompactDiscoveryPayload() {
+        return compactDiscoveryPayload;
+    }
+
+    /**
+     * Enable or disable compact Discovery capability advertisement on HTTP sync requests.
+     *
+     * @param compactDiscoveryPayload whether to advertise compact-v1 capability
+     */
+    public void setCompactDiscoveryPayload(final boolean compactDiscoveryPayload) {
+        this.compactDiscoveryPayload = compactDiscoveryPayload;
     }
 
     @Override

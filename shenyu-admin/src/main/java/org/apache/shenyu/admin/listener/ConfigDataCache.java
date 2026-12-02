@@ -17,6 +17,11 @@
 
 package org.apache.shenyu.admin.listener;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+
 /**
  * Data cache to compare if data has changed.
  *
@@ -33,6 +38,8 @@ public class ConfigDataCache {
     private volatile long lastModifyTime;
 
     private final String namespaceId;
+
+    private final List<?> data;
     
     /**
      * Instantiates a new Config data cache.
@@ -41,13 +48,34 @@ public class ConfigDataCache {
      * @param json           the json
      * @param md5            the md5
      * @param lastModifyTime the last modify time
+     * @param namespaceId    the namespaceId
      */
     public ConfigDataCache(final String group, final String json, final String md5, final long lastModifyTime, final String namespaceId) {
+        this(group, namespaceId, new CachedPayload(json, md5, null), lastModifyTime);
+    }
+
+    private ConfigDataCache(final String group, final String namespaceId, final CachedPayload payload, final long lastModifyTime) {
         this.group = group;
-        this.json = json;
-        this.md5 = md5;
-        this.lastModifyTime = lastModifyTime;
         this.namespaceId = namespaceId;
+        this.json = payload.json();
+        this.md5 = payload.md5();
+        this.lastModifyTime = lastModifyTime;
+        this.data = Objects.isNull(payload.data()) ? null : Collections.unmodifiableList(new ArrayList<>(payload.data()));
+    }
+
+    /**
+     * Create a cache snapshot carrying immutable typed items so fetch requests avoid re-parsing JSON.
+     *
+     * @param group       the cache key
+     * @param namespaceId the namespaceId
+     * @param json        the serialized json
+     * @param md5         the json md5
+     * @param data        the typed snapshot items
+     * @return new cache snapshot
+     */
+    public static ConfigDataCache create(final String group, final String namespaceId,
+                                         final String json, final String md5, final List<?> data) {
+        return new ConfigDataCache(group, namespaceId, new CachedPayload(json, md5, data), System.currentTimeMillis());
     }
     
     /**
@@ -106,6 +134,15 @@ public class ConfigDataCache {
         return namespaceId;
     }
 
+    /**
+     * Gets cached typed snapshot items when available.
+     *
+     * @return immutable snapshot items, or {@code null} when only JSON was supplied
+     */
+    public List<?> getData() {
+        return data;
+    }
+
     @Override
     public String toString() {
         return "{"
@@ -113,5 +150,8 @@ public class ConfigDataCache {
                 + ", md5='" + md5 + '\''
                 + ", lastModifyTime=" + lastModifyTime
                 + '}';
+    }
+
+    private record CachedPayload(String json, String md5, List<?> data) {
     }
 }

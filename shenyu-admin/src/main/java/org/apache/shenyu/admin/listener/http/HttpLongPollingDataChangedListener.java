@@ -29,6 +29,7 @@ import org.apache.shenyu.admin.service.publish.InstanceInfoReportEventPublisher;
 import org.apache.shenyu.admin.spring.SpringBeanUtils;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
 import org.apache.shenyu.common.concurrent.ShenyuThreadFactory;
+import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.constant.HttpConstants;
 import org.apache.shenyu.common.constant.InstanceTypeConstants;
 import org.apache.shenyu.common.dto.AppAuthData;
@@ -200,6 +201,11 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
     }
 
     @Override
+    protected boolean isCompactDiscoveryPayloadEnabled() {
+        return Objects.nonNull(httpSyncProperties) && httpSyncProperties.isCompactDiscoveryPayload();
+    }
+
+    @Override
     protected ConfigDataCache getOrLoadCache(final ConfigGroupEnum groupKey, final String namespaceId) {
         String cacheKey = buildCacheKey(namespaceId, groupKey.name());
         ConfigDataCache config = CACHE.get(cacheKey);
@@ -210,6 +216,22 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
             config = CACHE.get(cacheKey);
             if (Objects.isNull(config)) {
                 config = this.loadMissingGroupCache(groupKey, namespaceId);
+            }
+        }
+        return config;
+    }
+
+    @Override
+    protected ConfigDataCache getOrLoadCompactDiscoveryCache(final String namespaceId) {
+        String cacheKey = buildCompactDiscoveryCacheKey(namespaceId);
+        ConfigDataCache config = CACHE.get(cacheKey);
+        if (Objects.nonNull(config)) {
+            return config;
+        }
+        synchronized (refreshLocks.computeIfAbsent(namespaceId, key -> new Object())) {
+            config = CACHE.get(cacheKey);
+            if (Objects.isNull(config)) {
+                config = this.loadMissingCompactDiscoveryCache(namespaceId);
             }
         }
         return config;
@@ -362,6 +384,7 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
     private List<ConfigGroupEnum> compareChangedGroup(final HttpServletRequest request) {
         List<ConfigGroupEnum> changedGroup = new ArrayList<>(ConfigGroupEnum.values().length);
         String namespaceId = getNamespaceId(request);
+        boolean compactDiscovery = isCompactDiscoveryRequested(request);
         for (ConfigGroupEnum group : ConfigGroupEnum.values()) {
             // md5,lastModifyTime
             String[] params = StringUtils.split(request.getParameter(group.name()), ',');
@@ -371,7 +394,7 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
             String clientMd5 = params[0];
             long clientModifyTime = NumberUtils.toLong(params[1]);
 
-            ConfigDataCache serverCache = resolveServerCache(group, namespaceId);
+            ConfigDataCache serverCache = resolveServerCache(group, namespaceId, compactDiscovery);
             // do check.
             if (this.checkCacheDelayAndUpdate(serverCache, clientMd5, clientModifyTime)) {
                 changedGroup.add(group);
@@ -380,7 +403,28 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
         return changedGroup;
     }
 
-    private ConfigDataCache resolveServerCache(final ConfigGroupEnum group, final String namespaceId) {
+    private boolean isCompactDiscoveryRequested(final HttpServletRequest request) {
+        return this.isCompactDiscoveryPayloadEnabled()
+                && Constants.COMPACT_DISCOVERY_PAYLOAD_V1.equals(request.getHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD));
+    }
+
+    private String extractClientDiscoveryMd5(final HttpServletRequest request) {
+        String[] params = StringUtils.split(request.getParameter(ConfigGroupEnum.DISCOVER_UPSTREAM.name()), ',');
+        return Objects.nonNull(params) && params.length > 0 ? params[0] : null;
+    }
+
+    private ConfigDataCache resolveServerCache(final ConfigGroupEnum group, final String namespaceId,
+                                               final boolean compactDiscovery) {
+        if (group == ConfigGroupEnum.DISCOVER_UPSTREAM && compactDiscovery) {
+            ConfigDataCache compactCache = CACHE.get(buildCompactDiscoveryCacheKey(namespaceId));
+            if (Objects.nonNull(compactCache)) {
+                return compactCache;
+            }
+            if (!this.isNamespaceExist(namespaceId)) {
+                throw new ShenyuException("namespace is not exist");
+            }
+            return this.getOrLoadCompactDiscoveryCache(namespaceId);
+        }
         ConfigDataCache serverCache = CACHE.get(buildCacheKey(namespaceId, group.name()));
         if (Objects.nonNull(serverCache)) {
             return serverCache;
@@ -393,6 +437,17 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
 
     public static String buildCacheKey(final String namespaceId, final String group) {
         return namespaceId + "_" + group;
+    }
+
+    /**
+     * Build the representation-isolated cache key for compact-v1 Discovery payloads.
+     *
+     * @param namespaceId namespace identity
+     * @return cache key distinct from the legacy Discovery key
+     */
+    public static String buildCompactDiscoveryCacheKey(final String namespaceId) {
+        return buildCacheKey(namespaceId, ConfigGroupEnum.DISCOVER_UPSTREAM.name())
+                + "_" + Constants.COMPACT_DISCOVERY_PAYLOAD_V1;
     }
 
     /**
@@ -518,23 +573,74 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
 
         @Override
         public void run() {
-            String cacheKey = buildCacheKey(namespaceId, groupKey.name());
-            ConfigDataCache cache = CACHE.get(cacheKey);
-            if (Objects.nonNull(cache) && StringUtils.equals(cache.getMd5(), lastNotifiedMd5.get(cacheKey))) {
+            String legacyKey = buildCacheKey(namespaceId, groupKey.name());
+            ConfigDataCache legacyCache = CACHE.get(legacyKey);
+            boolean legacyChanged = hasUnnotifiedLegacyChange(legacyKey, legacyCache);
+            boolean trackCompact = groupKey == ConfigGroupEnum.DISCOVER_UPSTREAM && isCompactDiscoveryPayloadEnabled();
+            String compactKey = trackCompact ? buildCompactDiscoveryCacheKey(namespaceId) : null;
+            ConfigDataCache compactCache = trackCompact ? CACHE.get(compactKey) : null;
+            boolean compactChanged = trackCompact && hasUnnotifiedCompactChange(compactKey, compactCache);
+            if (!legacyChanged && !compactChanged) {
                 return;
             }
             BlockingQueue<LongPollingClient> namespaceClients = clientsMap.get(namespaceId);
             if (CollectionUtils.isEmpty(namespaceClients)) {
                 return;
             }
-            List<LongPollingClient> targetClients = new ArrayList<>(namespaceClients.size());
-            namespaceClients.drainTo(targetClients);
+            List<LongPollingClient> drained = new ArrayList<>(namespaceClients.size());
+            namespaceClients.drainTo(drained);
+            if (drained.isEmpty()) {
+                return;
+            }
+            recordNotifiedMd5(legacyKey, legacyCache, legacyChanged);
+            recordNotifiedMd5(compactKey, compactCache, compactChanged);
+            List<LongPollingClient> targetClients = trackCompact
+                    ? filterClientsByRepresentation(drained, namespaceClients, legacyChanged, compactCache)
+                    : drained;
             if (targetClients.isEmpty()) {
                 return;
             }
-            if (Objects.nonNull(cache)) {
+            dispatchNotification(targetClients);
+        }
+
+        private boolean hasUnnotifiedLegacyChange(final String cacheKey, final ConfigDataCache cache) {
+            return Objects.isNull(cache) || !StringUtils.equals(cache.getMd5(), lastNotifiedMd5.get(cacheKey));
+        }
+
+        private boolean hasUnnotifiedCompactChange(final String cacheKey, final ConfigDataCache cache) {
+            return Objects.nonNull(cache) && !StringUtils.equals(cache.getMd5(), lastNotifiedMd5.get(cacheKey));
+        }
+
+        private void recordNotifiedMd5(final String cacheKey, final ConfigDataCache cache, final boolean changed) {
+            if (changed && Objects.nonNull(cache)) {
                 lastNotifiedMd5.put(cacheKey, cache.getMd5());
             }
+        }
+
+        private List<LongPollingClient> filterClientsByRepresentation(final List<LongPollingClient> drained,
+                                                                      final BlockingQueue<LongPollingClient> queue,
+                                                                      final boolean legacyChanged,
+                                                                      final ConfigDataCache compactCache) {
+            List<LongPollingClient> notify = new ArrayList<>(drained.size());
+            for (LongPollingClient client : drained) {
+                boolean shouldNotify = client.compactDiscovery
+                        ? hasCompactClientDelta(client, compactCache) : legacyChanged;
+                if (shouldNotify) {
+                    notify.add(client);
+                } else if (!client.isCompleted.get()) {
+                    queue.offer(client);
+                }
+            }
+            return notify;
+        }
+
+        private boolean hasCompactClientDelta(final LongPollingClient client, final ConfigDataCache compactCache) {
+            return Objects.isNull(compactCache)
+                    || StringUtils.isBlank(client.clientDiscoveryMd5)
+                    || !StringUtils.equals(client.clientDiscoveryMd5, compactCache.getMd5());
+        }
+
+        private void dispatchNotification(final List<LongPollingClient> targetClients) {
             if (targetClients.size() > httpSyncProperties.getNotifyBatchSize()) {
                 List<List<LongPollingClient>> partitionClients = Lists.partition(targetClients, httpSyncProperties.getNotifyBatchSize());
                 partitionClients.forEach(item -> scheduler.execute(() -> doRun(item)));
@@ -590,6 +696,10 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
          */
         private final String namespaceId;
 
+        private final boolean compactDiscovery;
+
+        private final String clientDiscoveryMd5;
+
         /**
          * The Async timeout future.
          */
@@ -635,6 +745,11 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
             this.bootstrapInfo = bootstrapInfo;
             this.timeoutTime = timeoutTime;
             this.namespaceId = namespaceId;
+            this.compactDiscovery = Objects.nonNull(ac)
+                    && ac.getRequest() instanceof HttpServletRequest httpRequest
+                    && isCompactDiscoveryRequested(httpRequest);
+            this.clientDiscoveryMd5 = this.compactDiscovery
+                    ? extractClientDiscoveryMd5((HttpServletRequest) ac.getRequest()) : null;
             if (Objects.nonNull(ac)) {
                 try {
                     ac.addListener(this);

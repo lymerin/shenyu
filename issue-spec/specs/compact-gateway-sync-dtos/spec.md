@@ -19,3 +19,17 @@ Define the long-lived behavior contract for compact gateway configuration synchr
 
 - **WHEN** a `DISCOVER_UPSTREAM` `DELETE` event is sent to a `compact-v1` WebSocket session
 - **THEN** the compact payload omits `upstreamDataList` and retains `selectorId`, `pluginName`, `selectorName`, and `namespaceId` so gateway deletion handlers remove upstreams without transmitting upstream lists, while legacy sessions still receive the full payload
+
+### Requirement: Negotiate compact Discovery payloads over HTTP long-polling with representation-isolated MD5 caches
+
+HTTP long-polling MUST support per-request capability negotiation using `X-Shenyu-Discovery-Payload: compact-v1`, gated behind opt-in `shenyu.sync.http.compact-discovery-payload` (default `false`) on both Admin and gateway. Admin MUST maintain a representation-isolated `ConfigDataCache` and MD5 for compact Discovery snapshots so mixed legacy and compact gateways in the same namespace converge without refresh storms, and MUST avoid re-parsing cached JSON on `/configs/fetch`.
+
+#### Scenario: Mixed legacy and compact HTTP gateways in one namespace
+
+- **WHEN** Admin enables `shenyu.sync.http.compact-discovery-payload` and serves both legacy HTTP gateways (no header) and compact gateways (`X-Shenyu-Discovery-Payload: compact-v1`) on `/configs/fetch` and `/configs/listener`
+- **THEN** legacy gateways receive full `DiscoverySyncData` with legacy MD5 and compact gateways receive `DiscoverySyncPayload` with compact MD5, each matching its own MD5 on subsequent polls without refresh loops, and metadata-only updates (`dateUpdated`) do not churn compact gateways
+
+#### Scenario: Legacy Admin or unknown capability fallback over HTTP
+
+- **WHEN** Admin disables `shenyu.sync.http.compact-discovery-payload` or a gateway sends an unknown `X-Shenyu-Discovery-Payload` value
+- **THEN** Admin serves and compares against the full legacy Discovery representation so older or unaudited fleets continue operating without errors or refresh loops

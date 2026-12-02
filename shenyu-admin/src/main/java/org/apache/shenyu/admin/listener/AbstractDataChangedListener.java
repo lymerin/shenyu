@@ -43,6 +43,7 @@ import org.apache.shenyu.admin.service.SelectorService;
 import org.apache.shenyu.common.dto.AppAuthData;
 import org.apache.shenyu.common.dto.ConfigData;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.ProxyApiKeyData;
@@ -145,6 +146,31 @@ public abstract class AbstractDataChangedListener implements DataChangedListener
             default:
                 throw new IllegalStateException("Unexpected groupKey: " + groupKey);
         }
+    }
+
+    /**
+     * Fetch Discovery configuration using either the compact-v1 projection (when both requested
+     * by the gateway and enabled on Admin) or the legacy full representation.
+     *
+     * @param namespaceId      the namespaceId
+     * @param compactRequested whether the caller advertised compact-v1 capability
+     * @return the Discovery configuration data
+     */
+    public ConfigData<?> fetchDiscoveryConfig(final String namespaceId, final boolean compactRequested) {
+        if (compactRequested && this.isCompactDiscoveryPayloadEnabled()) {
+            ConfigDataCache config = this.getOrLoadCompactDiscoveryCache(namespaceId);
+            return buildConfigData(config, DiscoverySyncPayload.class);
+        }
+        return fetchConfig(ConfigGroupEnum.DISCOVER_UPSTREAM, namespaceId);
+    }
+
+    /**
+     * Whether Admin enables compact Discovery payload projection for this listener.
+     *
+     * @return true when compact Discovery payloads are enabled
+     */
+    protected boolean isCompactDiscoveryPayloadEnabled() {
+        return false;
     }
 
     @Override
@@ -350,17 +376,23 @@ public abstract class AbstractDataChangedListener implements DataChangedListener
      * @param data  the new config data
      */
     protected <T> void updateCache(final ConfigGroupEnum group, final List<T> data, final String namespaceId) {
+        String configDataCacheKey = HttpLongPollingDataChangedListener.buildCacheKey(namespaceId, group.name());
+        this.updateCacheByKey(configDataCacheKey, group, data, namespaceId, false);
+    }
+
+    private <T> void updateCacheByKey(final String cacheKey, final ConfigGroupEnum group,
+                                      final List<T> data, final String namespaceId,
+                                      final boolean retainTypedSnapshot) {
         String json = GsonUtils.getInstance().toJson(data);
         String newMd5 = DigestUtils.md5Hex(json);
-        ConfigDataCache oldConfig = CACHE.get(HttpLongPollingDataChangedListener.buildCacheKey(namespaceId, group.name()));
-        if (Objects.nonNull(oldConfig) && StringUtils.isNotBlank(oldConfig.getMd5())) {
-            if (oldConfig.getMd5().equals(newMd5)) {
-                LOG.info("config cache[{}] is not changed, skip update.", group);
-                return;
-            }
+        ConfigDataCache oldConfig = CACHE.get(cacheKey);
+        if (Objects.nonNull(oldConfig) && StringUtils.isNotBlank(oldConfig.getMd5()) && oldConfig.getMd5().equals(newMd5)) {
+            LOG.info("config cache[{}] is not changed, skip update.", group);
+            return;
         }
-        String configDataCacheKey = HttpLongPollingDataChangedListener.buildCacheKey(namespaceId, group.name());
-        ConfigDataCache newVal = new ConfigDataCache(configDataCacheKey, json, newMd5, System.currentTimeMillis(), namespaceId);
+        ConfigDataCache newVal = retainTypedSnapshot
+                ? ConfigDataCache.create(cacheKey, namespaceId, json, newMd5, data)
+                : new ConfigDataCache(cacheKey, json, newMd5, System.currentTimeMillis(), namespaceId);
         ConfigDataCache oldVal = CACHE.put(newVal.getGroup(), newVal);
         LOG.info("update config cache[{}], old: {}, updated: {}", group, oldVal, newVal);
     }
@@ -375,10 +407,18 @@ public abstract class AbstractDataChangedListener implements DataChangedListener
      * @return the existing snapshot if concurrently published, otherwise the newly inserted snapshot
      */
     protected <T> ConfigDataCache putCacheIfAbsent(final ConfigGroupEnum group, final List<T> data, final String namespaceId) {
+        String configDataCacheKey = HttpLongPollingDataChangedListener.buildCacheKey(namespaceId, group.name());
+        return this.putCacheIfAbsentByKey(configDataCacheKey, group, data, namespaceId, false);
+    }
+
+    private <T> ConfigDataCache putCacheIfAbsentByKey(final String cacheKey, final ConfigGroupEnum group,
+                                                      final List<T> data, final String namespaceId,
+                                                      final boolean retainTypedSnapshot) {
         String json = GsonUtils.getInstance().toJson(data);
         String newMd5 = DigestUtils.md5Hex(json);
-        String configDataCacheKey = HttpLongPollingDataChangedListener.buildCacheKey(namespaceId, group.name());
-        ConfigDataCache newVal = new ConfigDataCache(configDataCacheKey, json, newMd5, System.currentTimeMillis(), namespaceId);
+        ConfigDataCache newVal = retainTypedSnapshot
+                ? ConfigDataCache.create(cacheKey, namespaceId, json, newMd5, data)
+                : new ConfigDataCache(cacheKey, json, newMd5, System.currentTimeMillis(), namespaceId);
         ConfigDataCache existing = CACHE.putIfAbsent(newVal.getGroup(), newVal);
         if (Objects.nonNull(existing)) {
             return existing;
@@ -441,6 +481,34 @@ public abstract class AbstractDataChangedListener implements DataChangedListener
     }
 
     /**
+     * Get cached compact Discovery configuration for a namespace, loading from persistence if absent.
+     *
+     * @param namespaceId the namespaceId
+     * @return the cached compact Discovery configuration
+     */
+    protected ConfigDataCache getOrLoadCompactDiscoveryCache(final String namespaceId) {
+        String cacheKey = HttpLongPollingDataChangedListener.buildCompactDiscoveryCacheKey(namespaceId);
+        ConfigDataCache config = CACHE.get(cacheKey);
+        if (Objects.isNull(config)) {
+            config = this.loadMissingCompactDiscoveryCache(namespaceId);
+        }
+        return config;
+    }
+
+    /**
+     * Load missing compact Discovery cache from persistence without overwriting concurrent updates.
+     *
+     * @param namespaceId the namespaceId
+     * @return the cached compact Discovery configuration
+     */
+    protected ConfigDataCache loadMissingCompactDiscoveryCache(final String namespaceId) {
+        List<DiscoverySyncData> data = discoveryUpstreamService.listAllByNamespaceId(namespaceId);
+        this.putCacheIfAbsent(ConfigGroupEnum.DISCOVER_UPSTREAM, data, namespaceId);
+        String compactKey = HttpLongPollingDataChangedListener.buildCompactDiscoveryCacheKey(namespaceId);
+        return this.putCacheIfAbsentByKey(compactKey, ConfigGroupEnum.DISCOVER_UPSTREAM, projectDiscoveryPayloads(data), namespaceId, true);
+    }
+
+    /**
      * Check whether the namespace exists in persistence.
      *
      * @param namespaceId namespace id
@@ -490,7 +558,23 @@ public abstract class AbstractDataChangedListener implements DataChangedListener
     }
 
     protected void updateDiscoveryUpstreamDataCache(final String namespaceId) {
-        this.updateCache(ConfigGroupEnum.DISCOVER_UPSTREAM, discoveryUpstreamService.listAllByNamespaceId(namespaceId), namespaceId);
+        List<DiscoverySyncData> data = discoveryUpstreamService.listAllByNamespaceId(namespaceId);
+        this.updateCache(ConfigGroupEnum.DISCOVER_UPSTREAM, data, namespaceId);
+        if (this.isCompactDiscoveryPayloadEnabled()) {
+            String compactKey = HttpLongPollingDataChangedListener.buildCompactDiscoveryCacheKey(namespaceId);
+            this.updateCacheByKey(compactKey, ConfigGroupEnum.DISCOVER_UPSTREAM, projectDiscoveryPayloads(data), namespaceId, true);
+        }
+    }
+
+    private List<DiscoverySyncPayload> projectDiscoveryPayloads(final List<DiscoverySyncData> data) {
+        if (CollectionUtils.isEmpty(data)) {
+            return new ArrayList<>();
+        }
+        List<DiscoverySyncPayload> payloads = new ArrayList<>(data.size());
+        for (DiscoverySyncData item : data) {
+            payloads.add(DiscoverySyncPayload.from(item));
+        }
+        return payloads;
     }
 
     protected void updateAiProxyApiKeyCache(final String namespaceId) {
@@ -520,7 +604,12 @@ public abstract class AbstractDataChangedListener implements DataChangedListener
         }
     }
 
+    @SuppressWarnings("unchecked")
     private <T> ConfigData<T> buildConfigData(final ConfigDataCache config, final Class<T> dataType) {
+        List<?> cachedData = config.getData();
+        if (Objects.nonNull(cachedData)) {
+            return new ConfigData<>(config.getMd5(), config.getLastModifyTime(), (List<T>) cachedData);
+        }
         return new ConfigData<>(config.getMd5(), config.getLastModifyTime(), GsonUtils.getInstance().fromList(config.getJson(), dataType));
     }
 
