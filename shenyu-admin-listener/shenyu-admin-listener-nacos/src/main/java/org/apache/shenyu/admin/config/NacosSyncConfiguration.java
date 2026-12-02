@@ -27,6 +27,7 @@ import org.apache.shenyu.admin.listener.nacos.NacosDataChangedInit;
 import org.apache.shenyu.admin.listener.nacos.NacosDataChangedListener;
 import org.apache.shenyu.infra.nacos.autoconfig.ConditionOnSyncNacos;
 import org.apache.shenyu.infra.nacos.autoconfig.NacosProperties;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -43,6 +44,9 @@ import java.util.Properties;
 @ConditionOnSyncNacos
 @EnableConfigurationProperties(NacosProperties.class)
 public class NacosSyncConfiguration {
+
+    @Value("${shenyu.sync.nacos.compact-discovery-payload:false}")
+    private boolean compactDiscoveryPayload;
 
     /**
      * register configService in spring ioc.
@@ -89,7 +93,9 @@ public class NacosSyncConfiguration {
     @Bean
     @ConditionalOnMissingBean(NacosDataChangedListener.class)
     public DataChangedListener nacosDataChangedListener(final ConfigService configService) {
-        return new NacosDataChangedListener(configService);
+        NacosDataChangedListener listener = new NacosDataChangedListener(configService);
+        listener.setCompactDiscoveryPayload(compactDiscoveryPayload);
+        return listener;
     }
 
     /**

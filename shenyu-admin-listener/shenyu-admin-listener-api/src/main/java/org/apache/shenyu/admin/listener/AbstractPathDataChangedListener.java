@@ -27,6 +27,7 @@ import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.enums.DataEventTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.slf4j.Logger;
@@ -34,6 +35,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
@@ -46,6 +48,26 @@ public abstract class AbstractPathDataChangedListener implements DataChangedList
     private final Object ruleSyncObject = new Object();
 
     private final Object selectorSyncObject = new Object();
+
+    private volatile boolean compactDiscoveryPayload;
+
+    /**
+     * Whether compact Discovery projection is enabled for this path listener.
+     *
+     * @return true when compact Discovery payloads are enabled
+     */
+    public boolean isCompactDiscoveryPayload() {
+        return compactDiscoveryPayload;
+    }
+
+    /**
+     * Enables or disables compact Discovery projection for this path listener.
+     *
+     * @param compactDiscoveryPayload whether to project Discovery nodes with {@link DiscoverySyncPayload}
+     */
+    public void setCompactDiscoveryPayload(final boolean compactDiscoveryPayload) {
+        this.compactDiscoveryPayload = compactDiscoveryPayload;
+    }
 
     @Override
     public void onAppAuthChanged(final List<AppAuthData> changed, final DataEventTypeEnum eventType) {
@@ -111,8 +133,15 @@ public abstract class AbstractPathDataChangedListener implements DataChangedList
                 continue;
             }
             // create or update
-            createOrUpdate(upstreamPath, data);
-            LOG.info("[DataChangedListener] change discoveryUpstream path={}|data={}", upstreamPath, GsonUtils.getInstance().toJson(data));
+            Object payload = compactDiscoveryPayload ? DiscoverySyncPayload.from(data) : data;
+            createOrUpdate(upstreamPath, payload);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("[DataChangedListener] change discoveryUpstream path={}|data={}",
+                        upstreamPath, GsonUtils.getInstance().toJson(payload));
+            } else {
+                LOG.info("[DataChangedListener] change discoveryUpstream path={}|count={}", upstreamPath,
+                        Objects.isNull(data.getUpstreamDataList()) ? 0 : data.getUpstreamDataList().size());
+            }
         }
     }
 

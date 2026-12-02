@@ -21,6 +21,9 @@ import com.google.common.collect.ImmutableList;
 import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.constant.DefaultPathConstants;
 import org.apache.shenyu.common.dto.AppAuthData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
@@ -37,8 +40,13 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 
 import static org.mockito.Mockito.times;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isA;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -315,6 +323,26 @@ public final class ZookeeperDataChangedListenerTest {
         when(zkClient.isExist(ruleRealPath)).thenReturn(true);
         zookeeperDataChangedListener.onRuleChanged(ImmutableList.of(ruleData), DataEventTypeEnum.DELETE);
         verify(zkClient, times(1)).delete(ruleRealPath);
+    }
+
+    @Test
+    public void testOnDiscoveryUpstreamChangedCompactOptIn() {
+        DiscoverySyncData discoverySyncData = new DiscoverySyncData();
+        discoverySyncData.setDiscoveryHandlerId("handler-1");
+        discoverySyncData.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
+        discoverySyncData.setPluginName(MOCK_PLUGIN_NAME);
+        discoverySyncData.setSelectorId(MOCK_SELECTOR_ID);
+        discoverySyncData.setUpstreamDataList(Collections.singletonList(
+                DiscoveryUpstreamData.builder().id("up-1").url("127.0.0.1:8080").build()));
+        assertFalse(zookeeperDataChangedListener.isCompactDiscoveryPayload());
+        ZookeeperDataChangedListener compactListener = new ZookeeperDataChangedListener(zkClient);
+        compactListener.setCompactDiscoveryPayload(true);
+        assertTrue(compactListener.isCompactDiscoveryPayload());
+        compactListener.onDiscoveryUpstreamChanged(Collections.singletonList(discoverySyncData), DataEventTypeEnum.UPDATE);
+
+        String upstreamPath = DefaultPathConstants.buildDiscoveryUpstreamPath(
+                Constants.SYS_DEFAULT_NAMESPACE_ID, MOCK_PLUGIN_NAME, MOCK_SELECTOR_ID);
+        verify(zkClient, times(1)).createOrUpdate(eq(upstreamPath), isA(DiscoverySyncPayload.class), eq(CreateMode.PERSISTENT));
     }
 
 }

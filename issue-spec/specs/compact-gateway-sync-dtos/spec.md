@@ -33,3 +33,17 @@ HTTP long-polling MUST support per-request capability negotiation using `X-Sheny
 
 - **WHEN** Admin disables `shenyu.sync.http.compact-discovery-payload` or a gateway sends an unknown `X-Shenyu-Discovery-Payload` value
 - **THEN** Admin serves and compares against the full legacy Discovery representation so older or unaudited fleets continue operating without errors or refresh loops
+
+### Requirement: Opt-in compact Discovery projection for registry-backed sync channels
+
+Registry-backed synchronization listeners (`zookeeper`, `etcd`, `nacos`, `apollo`) MUST support opt-in compact Discovery projection via `shenyu.sync.<channel>.compact-discovery-payload` (default `false`), reusing `DiscoverySyncPayload` while preserving identical node paths, data IDs, and `.list` membership keys. Path-based discovery updates MUST NOT serialize full payloads to JSON unconditionally at `INFO` level.
+
+#### Scenario: Opt-in registry compact Discovery write and gateway decoding
+
+- **WHEN** Admin enables `shenyu.sync.<channel>.compact-discovery-payload: true` for a path-based (`zookeeper`, `etcd`) or node-based (`nacos`, `apollo`) registry channel and publishes Discovery updates, refreshes, or deletes
+- **THEN** Admin writes `DiscoverySyncPayload` JSON to the exact same registry path or data ID without mutating source `DiscoverySyncData`, preserves empty upstream list clearing semantics and delete key handling, and built-in ShenYu gateway subscribers decode the JSON directly into `DiscoverySyncData` without gateway-side changes
+
+#### Scenario: Default registry behavior remains backward compatible
+
+- **WHEN** `shenyu.sync.<channel>.compact-discovery-payload` is omitted or `false`
+- **THEN** registry listeners continue publishing full `DiscoverySyncData` payloads unchanged

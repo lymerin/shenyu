@@ -102,10 +102,14 @@ shenyu:
 #      clusterName: test
 #      namespace: application
 #      token: 0fff5645fc74ee5e0d63a6389433c8c8afc0beea31eed0279ecc1c8961d12da9
+#      # Fleet-wide opt-in for shared Apollo store; audit external gateway consumers first. See shenyu-admin/README.md.
+#      compact-discovery-payload: false
 #    zookeeper:
 #      url: localhost:2181
 #      sessionTimeoutMilliseconds: 5000
 #      connectionTimeoutMilliseconds: 2000
+#      # Fleet-wide opt-in for shared ZooKeeper store; audit external gateway consumers first. See shenyu-admin/README.md.
+#      compact-discovery-payload: false
 #    http:
 #      enabled: true
 #      # Opt in only after checking built-in and external gateway consumers. See shenyu-admin/README.md.
@@ -118,6 +122,8 @@ shenyu:
 #      namespace: 1c10d748-af86-43b9-8265-75f487d20c6c
 #      username:
 #      password:
+#      # Fleet-wide opt-in for shared Nacos store; audit external gateway consumers first. See shenyu-admin/README.md.
+#      compact-discovery-payload: false
 #      context-path: nacos
 #      acm:
 #        enabled: false
