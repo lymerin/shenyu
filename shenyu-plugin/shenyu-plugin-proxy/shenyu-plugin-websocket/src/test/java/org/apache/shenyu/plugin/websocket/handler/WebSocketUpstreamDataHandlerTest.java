@@ -18,6 +18,7 @@
 package org.apache.shenyu.plugin.websocket.handler;
 
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
@@ -178,5 +179,40 @@ public class WebSocketUpstreamDataHandlerTest {
     @Test
     public void pluginNameTest() {
         assertEquals(PluginEnum.WEB_SOCKET.getName(), webSocketUpstreamDataHandler.pluginName());
+    }
+
+    @Test
+    public void testCompactWirePayloadPreservesWarmupTimestampAndProps() {
+        Timestamp created = Timestamp.valueOf("2026-01-02 03:04:05");
+        DiscoveryUpstreamData upstream = DiscoveryUpstreamData.builder()
+                .id("up-1")
+                .discoveryHandlerId("dh-1")
+                .protocol("ws://")
+                .url("compact-ws:8080")
+                .status(0)
+                .weight(40)
+                .props("{\"warmup\":\"15\",\"healthCheckEnabled\":\"false\"}")
+                .namespaceId("default")
+                .dateCreated(created)
+                .dateUpdated(Timestamp.valueOf("2026-01-02 04:05:06"))
+                .build();
+        DiscoverySyncData source = new DiscoverySyncData();
+        source.setDiscoveryHandlerId("dh-1");
+        source.setSelectorId("handler");
+        source.setPluginName(PluginEnum.WEB_SOCKET.getName());
+        source.setNamespaceId("default");
+        source.setUpstreamDataList(List.of(upstream));
+
+        String compactJson = GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source));
+        DiscoverySyncData decoded = GsonUtils.getInstance().fromJson(compactJson, DiscoverySyncData.class);
+        webSocketUpstreamDataHandler.handlerDiscoveryUpstreamData(decoded);
+
+        Upstream applied = UpstreamCacheManager.getInstance().findUpstreamListBySelectorId("handler").get(0);
+        assertEquals("ws://", applied.getProtocol());
+        assertEquals("compact-ws:8080", applied.getUrl());
+        assertEquals(40, applied.getWeight());
+        assertEquals(15, applied.getWarmup());
+        assertFalse(applied.isHealthCheckEnabled());
+        assertEquals(created.getTime(), applied.getTimestamp());
     }
 }

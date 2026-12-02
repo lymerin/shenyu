@@ -47,3 +47,12 @@ Registry-backed synchronization listeners (`zookeeper`, `etcd`, `nacos`, `apollo
 
 - **WHEN** `shenyu.sync.<channel>.compact-discovery-payload` is omitted or `false`
 - **THEN** registry listeners continue publishing full `DiscoverySyncData` payloads unchanged
+
+### Requirement: Maintain audited field inventory, plugin handler regression coverage, and reproducible multi-channel benchmark evidence
+
+The repository MUST document the field-to-consumer inventory distinguishing built-in gateway reads from external/WASM/legacy contract requirements (`docs/compact-gateway-sync-dtos.md`), verify compact wire round-trips through built-in Discovery upstream handlers (`divide`, `grpc`, `websocket`, `tcp`), and maintain an opt-in multi-channel benchmark (`CompactDiscoveryPayloadBenchmark`) covering 1k/10k+ upstreams with small and large `props`, wire JSON/Gzip bytes, CPU/allocation/GC, apply wall time, and full-window concurrent in-memory lookup latency (while explicitly distinguishing that in-process boundary from deployed live-cluster business-request p99).
+
+#### Scenario: Opt-in benchmark stays out of default CI test runs
+
+- **WHEN** standard `./mvnw test` runs without `-Dshenyu.compact.discovery.benchmark=true`
+- **THEN** `CompactDiscoveryPayloadBenchmark` does not execute or slow down normal CI, and when explicitly invoked it verifies legacy-vs-compact functional equivalence and outputs repeat-run CSV metrics

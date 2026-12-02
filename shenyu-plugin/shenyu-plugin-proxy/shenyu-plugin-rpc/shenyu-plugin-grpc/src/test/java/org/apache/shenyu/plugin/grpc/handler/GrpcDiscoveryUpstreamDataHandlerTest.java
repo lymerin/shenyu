@@ -18,14 +18,17 @@
 package org.apache.shenyu.plugin.grpc.handler;
 
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.convert.selector.GrpcUpstream;
+import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamKey;
 import org.apache.shenyu.plugin.grpc.cache.ApplicationConfigCache;
 import org.apache.shenyu.plugin.grpc.cache.GrpcClientCache;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Timestamp;
 import java.util.Collections;
 import java.util.List;
 
@@ -72,5 +75,40 @@ public final class GrpcDiscoveryUpstreamDataHandlerTest {
         new GrpcDiscoveryUpstreamDataHandler().removeDiscoveryUpstreamData(new DiscoveryUpstreamKey("grpc", SELECTOR_ID, null));
 
         assertNull(GrpcClientCache.getGrpcClient(SELECTOR_ID));
+    }
+
+    @Test
+    public void testCompactWirePayloadPreservesWarmupTimestampAndProps() {
+        Timestamp created = Timestamp.valueOf("2026-01-02 03:04:05");
+        DiscoveryUpstreamData upstream = DiscoveryUpstreamData.builder()
+                .id("up-1")
+                .discoveryHandlerId("dh-1")
+                .protocol("grpc://")
+                .url("127.0.0.1:9091")
+                .weight(60)
+                .status(0)
+                .props("{\"warmup\":\"30\",\"healthCheckEnabled\":\"false\"}")
+                .namespaceId("default")
+                .dateCreated(created)
+                .dateUpdated(Timestamp.valueOf("2026-01-02 04:05:06"))
+                .build();
+        DiscoverySyncData source = new DiscoverySyncData();
+        source.setDiscoveryHandlerId("dh-1");
+        source.setSelectorId(SELECTOR_ID);
+        source.setPluginName("grpc");
+        source.setNamespaceId("default");
+        source.setUpstreamDataList(Collections.singletonList(upstream));
+
+        String compactJson = GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source));
+        DiscoverySyncData decoded = GsonUtils.getInstance().fromJson(compactJson, DiscoverySyncData.class);
+        new GrpcDiscoveryUpstreamDataHandler().handlerDiscoveryUpstreamData(decoded);
+
+        List<GrpcUpstream> upstreamList = ApplicationConfigCache.getInstance().getGrpcUpstreamListCache(SELECTOR_ID);
+        assertEquals(1, upstreamList.size());
+        assertEquals("grpc://", upstreamList.get(0).getProtocol());
+        assertEquals("127.0.0.1:9091", upstreamList.get(0).getUpstreamUrl());
+        assertEquals(60, upstreamList.get(0).getWeight());
+        assertEquals(created.getTime(), upstreamList.get(0).getTimestamp());
+        assertFalse(upstreamList.get(0).isHealthCheckEnabled());
     }
 }
