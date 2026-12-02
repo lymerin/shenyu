@@ -22,9 +22,9 @@ import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.admin.listener.DataChangedListener;
-import org.apache.shenyu.admin.model.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.dto.AppAuthData;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.ProxyApiKeyData;
@@ -194,19 +194,27 @@ public class WebsocketDataChangedListener implements DataChangedListener {
     public void onDiscoveryUpstreamChanged(final List<DiscoverySyncData> discoveryUpstreamList, final DataEventTypeEnum eventType) {
         if (compactDiscoveryPayload && CollectionUtils.isNotEmpty(discoveryUpstreamList)) {
             for (Map.Entry<String, List<DiscoverySyncData>> entry : groupByNamespace(discoveryUpstreamList, DiscoverySyncData::getNamespaceId).entrySet()) {
-                WebsocketCollector.sendDiscovery(entry.getKey(),
-                        () -> GsonUtils.getInstance().toJson(new WebsocketData<>(ConfigGroupEnum.DISCOVER_UPSTREAM.name(), eventType.name(), entry.getValue())),
-                        () -> {
-                            List<DiscoverySyncPayload> payloads = new ArrayList<>(entry.getValue().size());
-                            entry.getValue().forEach(data -> payloads.add(DiscoverySyncPayload.from(data)));
-                            return GsonUtils.getInstance().toJson(new WebsocketData<>(ConfigGroupEnum.DISCOVER_UPSTREAM.name(), eventType.name(), payloads));
-                        }, eventType);
+                WebsocketCollector.sendDiscoveryConfiguration(entry.getKey(),
+                        () -> new WebsocketData<>(ConfigGroupEnum.DISCOVER_UPSTREAM.name(), eventType.name(), entry.getValue()),
+                        () -> new WebsocketData<>(ConfigGroupEnum.DISCOVER_UPSTREAM.name(), eventType.name(),
+                                projectDiscovery(entry.getValue(), eventType)),
+                        eventType);
                 LOG.info("websocket config delivered, group={}, eventType={}, namespaceId={}, count={}",
                         ConfigGroupEnum.DISCOVER_UPSTREAM, eventType, entry.getKey(), entry.getValue().size());
             }
             return;
         }
         sendByNamespace(discoveryUpstreamList, eventType, ConfigGroupEnum.DISCOVER_UPSTREAM, DiscoverySyncData::getNamespaceId);
+    }
+
+    private List<DiscoverySyncPayload> projectDiscovery(final List<DiscoverySyncData> items, final DataEventTypeEnum eventType) {
+        List<DiscoverySyncPayload> payloads = new ArrayList<>(items.size());
+        for (DiscoverySyncData data : items) {
+            payloads.add(eventType == DataEventTypeEnum.DELETE
+                    ? DiscoverySyncPayload.forDelete(data)
+                    : DiscoverySyncPayload.from(data));
+        }
+        return payloads;
     }
 
     private <T> void sendByNamespace(final List<T> changed, final DataEventTypeEnum eventType,

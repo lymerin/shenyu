@@ -390,7 +390,7 @@ public final class WebsocketDataChangedListenerTest {
     }
 
     @ParameterizedTest
-    @EnumSource(value = DataEventTypeEnum.class, names = {"UPDATE", "CREATE", "DELETE", "MYSELF", "REFRESH"})
+    @EnumSource(value = DataEventTypeEnum.class, names = {"UPDATE", "CREATE", "MYSELF", "REFRESH"})
     public void testCompactDiscoveryPreservesRuntimeData(final DataEventTypeEnum eventType) {
         DiscoverySyncData data = discoveryData();
         final String original = GsonUtils.getInstance().toJson(data);
@@ -448,8 +448,8 @@ public final class WebsocketDataChangedListenerTest {
         try (MockedStatic<WebsocketCollector> collector = mockStatic(WebsocketCollector.class)) {
             new WebsocketDataChangedListener(true).onDiscoveryUpstreamChanged(data, DataEventTypeEnum.UPDATE);
             for (DiscoverySyncData item : List.of(first, second)) {
-                collector.verify(() -> WebsocketCollector.sendDiscovery(eq(item.getNamespaceId()), any(), argThat(message -> {
-                    JsonObject frame = JsonParser.parseString(message.get()).getAsJsonObject();
+                collector.verify(() -> WebsocketCollector.sendDiscoveryConfiguration(eq(item.getNamespaceId()), any(), argThat(envelope -> {
+                    JsonObject frame = JsonParser.parseString(GsonUtils.getInstance().toJson(envelope.get())).getAsJsonObject();
                     return frame.getAsJsonArray("data").size() == 1
                             && item.getSelectorId().equals(frame.getAsJsonArray("data").get(0).getAsJsonObject().get("selectorId").getAsString());
                 }), eq(DataEventTypeEnum.UPDATE)));
@@ -464,11 +464,25 @@ public final class WebsocketDataChangedListenerTest {
         data.setUpstreamDataList(null);
         try (MockedStatic<WebsocketCollector> collector = mockStatic(WebsocketCollector.class)) {
             new WebsocketDataChangedListener(true).onDiscoveryUpstreamChanged(Collections.singletonList(data), DataEventTypeEnum.DELETE);
-            collector.verify(() -> WebsocketCollector.sendDiscovery(eq(Constants.SYS_DEFAULT_NAMESPACE_ID), any(), argThat(message -> {
-                JsonObject item = JsonParser.parseString(message.get()).getAsJsonObject().getAsJsonArray("data").get(0).getAsJsonObject();
+            collector.verify(() -> WebsocketCollector.sendDiscoveryConfiguration(eq(Constants.SYS_DEFAULT_NAMESPACE_ID), any(), argThat(envelope -> {
+                JsonObject item = JsonParser.parseString(GsonUtils.getInstance().toJson(envelope.get())).getAsJsonObject()
+                        .getAsJsonArray("data").get(0).getAsJsonObject();
                 return !item.has("upstreamDataList") && "selector-id".equals(item.get("selectorId").getAsString());
             }), eq(DataEventTypeEnum.DELETE)));
         }
+    }
+
+    @Test
+    public void testCompactDiscoveryDeleteOmitsPopulatedUpstreams() {
+        DiscoverySyncData data = discoveryData();
+        String compact = discoveryMessage(new WebsocketDataChangedListener(true), data, DataEventTypeEnum.DELETE);
+        JsonObject item = JsonParser.parseString(compact).getAsJsonObject().getAsJsonArray("data").get(0).getAsJsonObject();
+        assertFalse(item.has("upstreamDataList"));
+        assertFalse(item.has("discoveryHandlerId"));
+        assertEquals(data.getSelectorId(), item.get("selectorId").getAsString());
+        assertEquals(data.getSelectorName(), item.get("selectorName").getAsString());
+        assertEquals(data.getPluginName(), item.get("pluginName").getAsString());
+        assertEquals(1, data.getUpstreamDataList().size());
     }
 
     @Test
@@ -492,9 +506,9 @@ public final class WebsocketDataChangedListenerTest {
                         messages.add(invocation.getArgument(1));
                         return null;
                     });
-            collector.when(() -> WebsocketCollector.sendDiscovery(eq(data.getNamespaceId()), any(), any(), eq(eventType)))
+            collector.when(() -> WebsocketCollector.sendDiscoveryConfiguration(eq(data.getNamespaceId()), any(), any(), eq(eventType)))
                     .thenAnswer(invocation -> {
-                        messages.add(invocation.<java.util.function.Supplier<String>>getArgument(2).get());
+                        messages.add(GsonUtils.getInstance().toJson(invocation.<java.util.function.Supplier<?>>getArgument(2).get()));
                         return null;
                     });
             // the non-compact path routes through sendConfiguration, which serializes the
