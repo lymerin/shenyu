@@ -18,6 +18,8 @@
 package org.apache.shenyu.plugin.tcp.handler;
 
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
+import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamKey;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.protocol.tcp.BootstrapServer;
@@ -28,6 +30,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.sql.Timestamp;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -179,6 +182,47 @@ public final class TcpUpstreamDataHandlerTest {
     @Test
     public void removeShouldIgnoreMissingSelectorIdentity() {
         assertDoesNotThrow(() -> dataHandler.removeDiscoveryUpstreamData(new DiscoveryUpstreamKey("tcp", null, null)));
+    }
+
+    @Test
+    public void compactWirePayloadShouldPreserveSelectorNameRoutingAndDelete() {
+        Timestamp created = Timestamp.valueOf("2026-01-02 03:04:05");
+        DiscoveryUpstreamData upstream = DiscoveryUpstreamData.builder()
+                .id("up-1")
+                .discoveryHandlerId("dh-1")
+                .protocol("tcp")
+                .url("127.0.0.1:10099")
+                .status(0)
+                .weight(75)
+                .props("{\"warmupTime\":10}")
+                .namespaceId("default")
+                .dateCreated(created)
+                .dateUpdated(Timestamp.valueOf("2026-01-02 04:05:06"))
+                .build();
+        DiscoverySyncData source = syncData(upstream);
+        source.setDiscoveryHandlerId("dh-1");
+        source.setPluginName("tcp");
+        source.setNamespaceId("default");
+
+        BootstrapServer bootstrapServer = mock(BootstrapServer.class);
+        factory.cache(configuration(SELECTOR), bootstrapServer);
+
+        String compactUpdateJson = GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source));
+        DiscoverySyncData decodedUpdate = GsonUtils.getInstance().fromJson(compactUpdateJson, DiscoverySyncData.class);
+        dataHandler.handlerDiscoveryUpstreamData(decodedUpdate);
+
+        List<DiscoveryUpstreamData> cached = UpstreamProvider.getSingleton().provide(SELECTOR);
+        assertEquals(1, cached.size());
+        assertEquals("127.0.0.1:10099", cached.get(0).getUrl());
+        assertEquals(created.getTime(), cached.get(0).getDateCreated().getTime());
+
+        String compactDeleteJson = GsonUtils.getInstance().toJson(DiscoverySyncPayload.forDelete(source));
+        assertFalse(compactDeleteJson.contains("upstreamDataList"));
+        DiscoverySyncData decodedDelete = GsonUtils.getInstance().fromJson(compactDeleteJson, DiscoverySyncData.class);
+        dataHandler.removeDiscoveryUpstreamData(DiscoveryUpstreamKey.from(decodedDelete));
+
+        assertFalse(UpstreamProvider.getSingleton().inCache(SELECTOR));
+        verify(bootstrapServer).removeCommonUpstream(cached);
     }
 
     private static TcpServerConfiguration configuration(final String selectorName) {

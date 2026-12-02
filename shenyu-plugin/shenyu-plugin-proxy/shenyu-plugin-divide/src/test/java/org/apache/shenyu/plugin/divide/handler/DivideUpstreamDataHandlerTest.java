@@ -18,6 +18,7 @@
 package org.apache.shenyu.plugin.divide.handler;
 
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamKey;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.enums.PluginEnum;
@@ -328,6 +329,42 @@ public class DivideUpstreamDataHandlerTest {
         // readiness travels through props into the loadbalancer entity, not through status
         publish(List.of(instance("sibling:8080", "{}"), instance("starting:8080", "{}")));
         assertEquals(2, UpstreamCacheManager.getInstance().findUpstreamListBySelectorId("handler").size());
+    }
+
+    @Test
+    public void testCompactWirePayloadPreservesWarmupTimestampAndProps() {
+        Timestamp created = Timestamp.valueOf("2026-01-02 03:04:05");
+        DiscoveryUpstreamData upstream = DiscoveryUpstreamData.builder()
+                .id("up-1")
+                .discoveryHandlerId("dh-1")
+                .protocol("http://")
+                .url("compact-divide:8080")
+                .status(0)
+                .weight(80)
+                .props("{\"warmup\":\"25\",\"healthCheckEnabled\":\"false\"}")
+                .namespaceId("default")
+                .dateCreated(created)
+                .dateUpdated(Timestamp.valueOf("2026-01-02 04:05:06"))
+                .build();
+        DiscoverySyncData source = new DiscoverySyncData();
+        source.setDiscoveryHandlerId("dh-1");
+        source.setSelectorId("handler");
+        source.setSelectorName("divide-selector");
+        source.setPluginName(PluginEnum.DIVIDE.getName());
+        source.setNamespaceId("default");
+        source.setUpstreamDataList(List.of(upstream));
+
+        String compactJson = GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source));
+        DiscoverySyncData decoded = GsonUtils.getInstance().fromJson(compactJson, DiscoverySyncData.class);
+        divideUpstreamDataHandler.handlerDiscoveryUpstreamData(decoded);
+
+        Upstream applied = UpstreamCacheManager.getInstance().findUpstreamListBySelectorId("handler").get(0);
+        assertEquals("http://", applied.getProtocol());
+        assertEquals("compact-divide:8080", applied.getUrl());
+        assertEquals(80, applied.getWeight());
+        assertEquals(25, applied.getWarmup());
+        assertFalse(applied.isHealthCheckEnabled());
+        assertEquals(created.getTime(), applied.getTimestamp());
     }
 
     private DiscoveryUpstreamData instance(final String url, final String props) {
