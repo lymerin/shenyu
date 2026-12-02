@@ -21,6 +21,7 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.constant.DefaultNodeConstants;
 import org.apache.shenyu.common.dto.AppAuthData;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.ProxySelectorData;
@@ -56,6 +57,8 @@ public abstract class AbstractNodeDataChangedListener implements DataChangedList
 
     private final Map<String, ReentrantLock> listSaveLockMap = new ConcurrentHashMap<>();
 
+    private volatile boolean compactDiscoveryPayload;
+
     /**
      * AbstractListDataChangedListener.
      *
@@ -63,6 +66,24 @@ public abstract class AbstractNodeDataChangedListener implements DataChangedList
      */
     protected AbstractNodeDataChangedListener(final ChangeData changeData) {
         this.changeData = changeData;
+    }
+
+    /**
+     * Whether compact Discovery projection is enabled for this node listener.
+     *
+     * @return true when compact Discovery payloads are enabled
+     */
+    public boolean isCompactDiscoveryPayload() {
+        return compactDiscoveryPayload;
+    }
+
+    /**
+     * Enables or disables compact Discovery projection for this node listener.
+     *
+     * @param compactDiscoveryPayload whether to project Discovery nodes with {@link DiscoverySyncPayload}
+     */
+    public void setCompactDiscoveryPayload(final boolean compactDiscoveryPayload) {
+        this.compactDiscoveryPayload = compactDiscoveryPayload;
     }
 
     @Override
@@ -301,7 +322,16 @@ public abstract class AbstractNodeDataChangedListener implements DataChangedList
         }
         final String namespaceId = changed.stream().map(value -> StringUtils.defaultString(value.getNamespaceId(), SYS_DEFAULT_NAMESPACE_ID)).findFirst().get();
         final String configKeyPrefix = namespaceId + DefaultNodeConstants.JOIN_POINT + changeData.getDiscoveryDataId() + DefaultNodeConstants.JOIN_POINT;
-        this.onCommonMultiChanged(changed, eventType, configKeyPrefix, DiscoverySyncData::getPluginName, DiscoverySyncData::getSelectorId);
+        if (compactDiscoveryPayload && eventType != DataEventTypeEnum.DELETE) {
+            final List<DiscoverySyncPayload> payloads = changed.stream()
+                    .map(DiscoverySyncPayload::from)
+                    .collect(Collectors.toList());
+            this.onCommonMultiChanged(payloads, eventType, configKeyPrefix,
+                    DiscoverySyncPayload::pluginName, DiscoverySyncPayload::selectorId);
+        } else {
+            this.onCommonMultiChanged(changed, eventType, configKeyPrefix,
+                    DiscoverySyncData::getPluginName, DiscoverySyncData::getSelectorId);
+        }
         LOG.debug("[DataChangedListener] DiscoveryUpstreamChanged {}", changeData.getDiscoveryDataId());
     }
 

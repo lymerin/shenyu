@@ -26,6 +26,7 @@ import org.apache.shenyu.infra.zookeeper.autoconfig.ZookeeperProperties;
 import org.apache.shenyu.infra.zookeeper.autoconfig.ConditionOnSyncZookeeper;
 import org.apache.shenyu.infra.zookeeper.client.ZookeeperClient;
 import org.apache.shenyu.infra.zookeeper.config.ZookeeperConfig;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -43,6 +44,9 @@ import java.util.Objects;
 @AutoConfiguration(after = {ZookeeperConfiguration.class})
 @ImportAutoConfiguration(ZookeeperConfiguration.class)
 public class ZookeeperSyncConfiguration {
+
+    @Value("${shenyu.sync.zookeeper.compact-discovery-payload:false}")
+    private boolean compactDiscoveryPayload;
 
     /**
      * register ZookeeperClient in spring ioc.
@@ -74,7 +78,9 @@ public class ZookeeperSyncConfiguration {
     @Bean
     @ConditionalOnMissingBean(ZookeeperDataChangedListener.class)
     public DataChangedListener zookeeperDataChangedListener(final ZookeeperClient zkClient) {
-        return new ZookeeperDataChangedListener(zkClient);
+        ZookeeperDataChangedListener listener = new ZookeeperDataChangedListener(zkClient);
+        listener.setCompactDiscoveryPayload(compactDiscoveryPayload);
+        return listener;
     }
 
     /**

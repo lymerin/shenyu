@@ -18,7 +18,11 @@
 package org.apache.shenyu.admin.listener.etcd;
 
 import com.google.common.collect.ImmutableList;
+import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.constant.DefaultPathConstants;
 import org.apache.shenyu.common.dto.AppAuthData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
@@ -27,11 +31,17 @@ import org.apache.shenyu.common.enums.DataEventTypeEnum;
 import org.apache.shenyu.infra.etcd.client.EtcdClient;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.util.Collections;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -137,5 +147,29 @@ public class EtcdDataDataChangedListenerTest {
         verify(etcdClient, times(3)).put(any(String.class), any(String.class));
         verify(etcdClient, times(1)).delete(any(String.class));
         verify(etcdClient, times(1)).deleteEtcdPathRecursive(any(String.class));
+    }
+
+    @Test
+    public void testOnDiscoveryUpstreamChangedCompactOptIn() {
+        DiscoverySyncData discoverySyncData = new DiscoverySyncData();
+        discoverySyncData.setDiscoveryHandlerId("handler-1");
+        discoverySyncData.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
+        discoverySyncData.setPluginName(MOCK_PLUGIN_NAME);
+        discoverySyncData.setSelectorId(MOCK_SELECTOR_ID);
+        discoverySyncData.setUpstreamDataList(Collections.singletonList(
+                DiscoveryUpstreamData.builder().id("up-1").url("127.0.0.1:8080").build()));
+
+        assertFalse(etcdDataDataChangedListener.isCompactDiscoveryPayload());
+        EtcdDataDataChangedListener compactListener = new EtcdDataDataChangedListener(etcdClient);
+        compactListener.setCompactDiscoveryPayload(true);
+        assertTrue(compactListener.isCompactDiscoveryPayload());
+        compactListener.onDiscoveryUpstreamChanged(Collections.singletonList(discoverySyncData), DataEventTypeEnum.UPDATE);
+
+        String upstreamPath = DefaultPathConstants.buildDiscoveryUpstreamPath(
+                Constants.SYS_DEFAULT_NAMESPACE_ID, MOCK_PLUGIN_NAME, MOCK_SELECTOR_ID);
+        ArgumentCaptor<String> valueCaptor = ArgumentCaptor.forClass(String.class);
+        verify(etcdClient, times(1)).put(eq(upstreamPath), valueCaptor.capture());
+        assertFalse(valueCaptor.getValue().contains("discoveryHandlerId"));
+        assertTrue(valueCaptor.getValue().contains("127.0.0.1:8080"));
     }
 }

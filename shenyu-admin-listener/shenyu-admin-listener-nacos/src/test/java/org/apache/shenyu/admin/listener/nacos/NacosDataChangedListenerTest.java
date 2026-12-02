@@ -20,7 +20,11 @@ package org.apache.shenyu.admin.listener.nacos;
 import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.api.exception.NacosException;
 import com.google.common.collect.ImmutableList;
+import org.apache.shenyu.common.constant.Constants;
+import org.apache.shenyu.common.constant.NacosPathConstants;
 import org.apache.shenyu.common.dto.AppAuthData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.MetaData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.RuleData;
@@ -28,13 +32,19 @@ import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.enums.DataEventTypeEnum;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.util.Collections;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -128,5 +138,30 @@ public class NacosDataChangedListenerTest {
         nacosDataChangedListener.onRuleChanged(ImmutableList.of(ruleData), DataEventTypeEnum.MYSELF);
         nacosDataChangedListener.onRuleChanged(ImmutableList.of(ruleData), DataEventTypeEnum.CREATE);
         verify(configService, times(6)).publishConfig(any(String.class), any(String.class), any(String.class), any(String.class));
+    }
+
+    @Test
+    public void testOnDiscoveryUpstreamChangedCompactOptIn() throws NacosException {
+        when(configService.getConfig(anyString(), anyString(), anyLong())).thenReturn(null);
+        DiscoverySyncData discoverySyncData = new DiscoverySyncData();
+        discoverySyncData.setDiscoveryHandlerId("handler-1");
+        discoverySyncData.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
+        discoverySyncData.setPluginName(MOCK_PLUGIN_NAME);
+        discoverySyncData.setSelectorId(MOCK_SELECTOR_ID);
+        discoverySyncData.setUpstreamDataList(Collections.singletonList(
+                DiscoveryUpstreamData.builder().id("up-1").url("127.0.0.1:8080").build()));
+
+        assertFalse(nacosDataChangedListener.isCompactDiscoveryPayload());
+        NacosDataChangedListener compactListener = new NacosDataChangedListener(configService);
+        compactListener.setCompactDiscoveryPayload(true);
+        assertTrue(compactListener.isCompactDiscoveryPayload());
+        compactListener.onDiscoveryUpstreamChanged(Collections.singletonList(discoverySyncData), DataEventTypeEnum.UPDATE);
+
+        String dataId = Constants.SYS_DEFAULT_NAMESPACE_ID + "." + NacosPathConstants.DISCOVERY_DATA_ID
+                + "." + MOCK_PLUGIN_NAME + "." + MOCK_SELECTOR_ID;
+        ArgumentCaptor<String> contentCaptor = ArgumentCaptor.forClass(String.class);
+        verify(configService, times(1)).publishConfig(eq(dataId), anyString(), contentCaptor.capture(), anyString());
+        assertFalse(contentCaptor.getValue().contains("discoveryHandlerId"));
+        assertTrue(contentCaptor.getValue().contains("127.0.0.1:8080"));
     }
 }

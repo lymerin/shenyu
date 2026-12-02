@@ -23,6 +23,7 @@ import org.apache.shenyu.admin.listener.DataChangedListener;
 import org.apache.shenyu.admin.listener.apollo.ApolloClient;
 import org.apache.shenyu.admin.listener.apollo.ApolloDataChangedInit;
 import org.apache.shenyu.admin.listener.apollo.ApolloDataChangedListener;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
@@ -36,6 +37,9 @@ import org.springframework.context.annotation.Configuration;
 @ConditionalOnProperty(prefix = "shenyu.sync.apollo", name = "meta")
 @EnableConfigurationProperties(ApolloProperties.class)
 public class ApolloSyncConfiguration {
+
+    @Value("${shenyu.sync.apollo.compact-discovery-payload:false}")
+    private boolean compactDiscoveryPayload;
 
 
     /**
@@ -58,7 +62,9 @@ public class ApolloSyncConfiguration {
     @Bean
     @ConditionalOnMissingBean(ApolloDataChangedListener.class)
     public DataChangedListener apolloDataChangeListener(final ApolloClient apolloClient) {
-        return new ApolloDataChangedListener(apolloClient);
+        ApolloDataChangedListener listener = new ApolloDataChangedListener(apolloClient);
+        listener.setCompactDiscoveryPayload(compactDiscoveryPayload);
+        return listener;
     }
 
     /**

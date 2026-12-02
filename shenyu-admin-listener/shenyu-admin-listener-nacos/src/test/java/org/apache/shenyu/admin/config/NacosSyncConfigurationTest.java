@@ -20,15 +20,26 @@ package org.apache.shenyu.admin.config;
 import com.alibaba.nacos.api.NacosFactory;
 import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.client.config.NacosConfigService;
+import org.apache.shenyu.admin.listener.nacos.NacosDataChangedListener;
+import org.apache.shenyu.admin.service.SyncDataService;
 import org.apache.shenyu.infra.nacos.autoconfig.NacosProperties;
 import org.apache.shenyu.infra.nacos.config.NacosACMConfig;
 import org.apache.shenyu.infra.nacos.config.NacosConfig;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.context.support.PropertySourcesPlaceholderConfigurer;
+import org.springframework.core.env.MapPropertySource;
 
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
+
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -39,6 +50,29 @@ public class NacosSyncConfigurationTest {
         NacosSyncConfiguration nacosListener = new NacosSyncConfiguration();
         NacosConfigService configService = mock(NacosConfigService.class);
         assertNotNull(nacosListener.nacosDataChangedListener(configService));
+    }
+
+    @Test
+    public void testNacosDataChangedListenerSpringPropertyBinding() {
+        assertFalse(loadCompactFlag(null));
+        assertFalse(loadCompactFlag("false"));
+        assertTrue(loadCompactFlag("true"));
+    }
+
+    private static boolean loadCompactFlag(final String compactProperty) {
+        Map<String, Object> props = new HashMap<>();
+        props.put("shenyu.sync.nacos.url", "localhost:8848");
+        if (Objects.nonNull(compactProperty)) {
+            props.put("shenyu.sync.nacos.compact-discovery-payload", compactProperty);
+        }
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.getEnvironment().getPropertySources().addFirst(new MapPropertySource("test", props));
+            context.registerBean(ConfigService.class, () -> mock(ConfigService.class));
+            context.registerBean(SyncDataService.class, () -> mock(SyncDataService.class));
+            context.register(PropertySourcesPlaceholderConfigurer.class, NacosSyncConfiguration.class);
+            context.refresh();
+            return context.getBean(NacosDataChangedListener.class).isCompactDiscoveryPayload();
+        }
     }
     
     @Test

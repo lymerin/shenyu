@@ -24,6 +24,7 @@ import org.apache.shenyu.admin.listener.etcd.EtcdDataDataChangedListener;
 import org.apache.shenyu.infra.etcd.autoconfig.ConditionOnSyncEtcd;
 import org.apache.shenyu.infra.etcd.autoconfig.EtcdConfiguration;
 import org.apache.shenyu.infra.etcd.client.EtcdClient;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -40,6 +41,9 @@ import org.springframework.context.annotation.Configuration;
 @ImportAutoConfiguration(EtcdConfiguration.class)
 public class EtcdSyncConfiguration {
 
+    @Value("${shenyu.sync.etcd.compact-discovery-payload:false}")
+    private boolean compactDiscoveryPayload;
+
     /**
      * Config event listener data changed listener.
      *
@@ -49,8 +53,9 @@ public class EtcdSyncConfiguration {
     @Bean
     @ConditionalOnMissingBean(EtcdDataDataChangedListener.class)
     public DataChangedListener etcdDataChangedListener(final EtcdClient etcdClient) {
-
-        return new EtcdDataDataChangedListener(etcdClient);
+        EtcdDataDataChangedListener listener = new EtcdDataDataChangedListener(etcdClient);
+        listener.setCompactDiscoveryPayload(compactDiscoveryPayload);
+        return listener;
     }
 
     /**

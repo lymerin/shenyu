@@ -17,13 +17,19 @@
 
 package org.apache.shenyu.admin.listener;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.apache.shenyu.common.constant.DefaultNodeConstants;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.enums.DataEventTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Timestamp;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -34,7 +40,11 @@ import java.util.Set;
 
 import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_ID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public final class AbstractNodeDataChangedListenerTest {
@@ -106,6 +116,101 @@ public final class AbstractNodeDataChangedListenerTest {
                 listener.config(configKeyPrefix + FIRST_PLUGIN + DefaultNodeConstants.JOIN_POINT + ADDED_ID));
     }
 
+    @Test
+    public void testOnDiscoveryUpstreamChangedUsesLegacyPayloadByDefault() {
+        TestNodeDataChangedListener listener = new TestNodeDataChangedListener();
+        DiscoverySyncData discoverySyncData = discoverySyncData(FIRST_PLUGIN, ADDED_ID);
+
+        listener.onDiscoveryUpstreamChanged(Collections.singletonList(discoverySyncData), DataEventTypeEnum.UPDATE);
+
+        assertFalse(listener.isCompactDiscoveryPayload());
+        assertEquals(Collections.singletonList(ADDED_ID), listener.config(discoveryListKey(FIRST_PLUGIN)));
+        assertSame(discoverySyncData, listener.config(discoveryDataKey(FIRST_PLUGIN, ADDED_ID)));
+    }
+
+    @Test
+    public void testOnDiscoveryUpstreamChangedProjectsCompactPayloadAcrossUpdateRefreshAndDelete() {
+        TestNodeDataChangedListener listener = new TestNodeDataChangedListener(true);
+        listener.putConfig(discoveryListKey(FIRST_PLUGIN), Arrays.asList(RETAINED_ID, STALE_ID));
+        listener.putConfig(discoveryDataKey(FIRST_PLUGIN, STALE_ID), discoverySyncData(FIRST_PLUGIN, STALE_ID));
+
+        DiscoverySyncData retained = discoverySyncData(FIRST_PLUGIN, RETAINED_ID);
+        DiscoverySyncData emptyUpstreams = discoverySyncData(FIRST_PLUGIN, ADDED_ID);
+        emptyUpstreams.setUpstreamDataList(Collections.emptyList());
+
+        listener.onDiscoveryUpstreamChanged(Arrays.asList(retained, emptyUpstreams), DataEventTypeEnum.REFRESH);
+
+        assertTrue(listener.isCompactDiscoveryPayload());
+        assertEquals(Arrays.asList(RETAINED_ID, ADDED_ID), listener.config(discoveryListKey(FIRST_PLUGIN)));
+        assertNull(listener.config(discoveryDataKey(FIRST_PLUGIN, STALE_ID)));
+        assertTrue(listener.wasDeleted(discoveryDataKey(FIRST_PLUGIN, STALE_ID)));
+
+        DiscoverySyncPayload payload = assertInstanceOf(
+                DiscoverySyncPayload.class, listener.config(discoveryDataKey(FIRST_PLUGIN, RETAINED_ID)));
+        String json = GsonUtils.getInstance().toJson(payload);
+        JsonObject root = JsonParser.parseString(json).getAsJsonObject();
+        assertFalse(root.has("discoveryHandlerId"));
+        JsonObject upstreamJson = root.getAsJsonArray("upstreamDataList").get(0).getAsJsonObject();
+        assertFalse(upstreamJson.has("id"));
+        assertFalse(upstreamJson.has("dateUpdated"));
+        assertFalse(upstreamJson.has("discoveryHandlerId"));
+        assertFalse(upstreamJson.has("namespaceId"));
+
+        // Source DTO remains unmutated and gateway decoding works transparently.
+        assertEquals("handler-1", retained.getDiscoveryHandlerId());
+        DiscoverySyncData decoded = GsonUtils.getInstance().fromJson(json, DiscoverySyncData.class);
+        assertEquals(RETAINED_ID, decoded.getSelectorId());
+        assertEquals(FIRST_PLUGIN, decoded.getPluginName());
+        assertEquals(NAMESPACE_ID, decoded.getNamespaceId());
+        assertEquals(1, decoded.getUpstreamDataList().size());
+        assertEquals("127.0.0.1:8080", decoded.getUpstreamDataList().get(0).getUrl());
+        assertNotNull(decoded.getUpstreamDataList().get(0).getDateCreated());
+
+        // Empty list preserves clearing semantics.
+        DiscoverySyncPayload emptyPayload = assertInstanceOf(
+                DiscoverySyncPayload.class, listener.config(discoveryDataKey(FIRST_PLUGIN, ADDED_ID)));
+        DiscoverySyncData decodedEmpty = GsonUtils.getInstance().fromJson(
+                GsonUtils.getInstance().toJson(emptyPayload), DiscoverySyncData.class);
+        assertNotNull(decodedEmpty.getUpstreamDataList());
+        assertTrue(decodedEmpty.getUpstreamDataList().isEmpty());
+
+        // DELETE removes exact dataId and updates list key.
+        listener.onDiscoveryUpstreamChanged(Collections.singletonList(retained), DataEventTypeEnum.DELETE);
+        assertTrue(listener.wasDeleted(discoveryDataKey(FIRST_PLUGIN, RETAINED_ID)));
+        assertEquals(Collections.singletonList(ADDED_ID), listener.config(discoveryListKey(FIRST_PLUGIN)));
+    }
+
+    private static DiscoverySyncData discoverySyncData(final String pluginName, final String selectorId) {
+        DiscoveryUpstreamData upstream = DiscoveryUpstreamData.builder()
+                .id("up-" + selectorId)
+                .discoveryHandlerId("handler-1")
+                .protocol("http://")
+                .url("127.0.0.1:8080")
+                .status(0)
+                .weight(50)
+                .props("{\"warmupTime\":\"10\"}")
+                .namespaceId(NAMESPACE_ID)
+                .dateCreated(Timestamp.valueOf("2026-01-02 03:04:05"))
+                .dateUpdated(Timestamp.valueOf("2026-01-02 04:05:06"))
+                .build();
+        DiscoverySyncData data = new DiscoverySyncData();
+        data.setDiscoveryHandlerId("handler-1");
+        data.setNamespaceId(NAMESPACE_ID);
+        data.setPluginName(pluginName);
+        data.setSelectorId(selectorId);
+        data.setSelectorName("selector-" + selectorId);
+        data.setUpstreamDataList(Collections.singletonList(upstream));
+        return data;
+    }
+
+    private static String discoveryListKey(final String pluginName) {
+        return NAMESPACE_ID + ".discovery." + pluginName + DefaultNodeConstants.POINT_LIST;
+    }
+
+    private static String discoveryDataKey(final String pluginName, final String selectorId) {
+        return NAMESPACE_ID + ".discovery." + pluginName + DefaultNodeConstants.JOIN_POINT + selectorId;
+    }
+
     private static PluginData pluginData(final String name) {
         return PluginData.builder()
                 .namespaceId(NAMESPACE_ID)
@@ -136,7 +241,12 @@ public final class AbstractNodeDataChangedListenerTest {
         private final Set<String> deletedDataIds = new HashSet<>();
 
         private TestNodeDataChangedListener() {
+            this(false);
+        }
+
+        private TestNodeDataChangedListener(final boolean compactDiscoveryPayload) {
             super(new ChangeData("plugin", "selector", "rule", "auth", "meta", "proxy.selector", "discovery"));
+            setCompactDiscoveryPayload(compactDiscoveryPayload);
         }
 
         @Override
