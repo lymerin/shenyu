@@ -18,9 +18,11 @@
 package org.apache.shenyu.common.dto;
 
 import com.fasterxml.jackson.annotation.JsonFormat;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.apache.shenyu.common.utils.DateUtils;
 
 import java.sql.Timestamp;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
@@ -39,6 +41,7 @@ import java.util.stream.Collectors;
  * @param namespaceId namespace identity
  * @param upstreamDataList runtime upstream configuration, or {@code null} on compact delete payloads
  */
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public record DiscoverySyncPayload(String selectorId, String pluginName, String selectorName,
                                    String namespaceId, List<UpstreamPayload> upstreamDataList) {
 
@@ -54,7 +57,9 @@ public record DiscoverySyncPayload(String selectorId, String pluginName, String 
             return null;
         }
         List<UpstreamPayload> upstreams = Objects.isNull(data.getUpstreamDataList()) ? null
-                : data.getUpstreamDataList().stream().map(UpstreamPayload::from).collect(Collectors.toList());
+                : Collections.unmodifiableList(data.getUpstreamDataList().stream()
+                .map(UpstreamPayload::from)
+                .collect(Collectors.toList()));
         return new DiscoverySyncPayload(data.getSelectorId(), data.getPluginName(), data.getSelectorName(),
                 data.getNamespaceId(), upstreams);
     }
@@ -84,11 +89,16 @@ public record DiscoverySyncPayload(String selectorId, String pluginName, String 
      * @param weight load-balancing weight
      * @param props opaque plugin metadata
      */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record UpstreamPayload(@JsonFormat(pattern = DateUtils.DATE_FORMAT_DATETIME) Timestamp dateCreated,
                                   String protocol, String url, int status, int weight, String props) {
 
         private static UpstreamPayload from(final DiscoveryUpstreamData data) {
-            return Objects.isNull(data) ? null : new UpstreamPayload(data.getDateCreated(), data.getProtocol(),
+            if (Objects.isNull(data)) {
+                return null;
+            }
+            Timestamp created = Objects.isNull(data.getDateCreated()) ? null : new Timestamp(data.getDateCreated().getTime());
+            return new UpstreamPayload(created, data.getProtocol(),
                     data.getUrl(), data.getStatus(), data.getWeight(), data.getProps());
         }
     }

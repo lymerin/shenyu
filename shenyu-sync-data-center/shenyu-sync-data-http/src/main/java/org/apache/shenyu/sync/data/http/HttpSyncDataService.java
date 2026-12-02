@@ -93,6 +93,8 @@ public class HttpSyncDataService implements SyncDataService {
 
     private final ShenyuConfig shenyuConfig;
 
+    private final boolean compactDiscoveryPayload;
+
     /**
      * Port of the application listener. Zero until the server initialization event.
      */
@@ -121,6 +123,7 @@ public class HttpSyncDataService implements SyncDataService {
         this.serverList = Lists.newArrayList(Splitter.on(",").split(httpConfig.getUrl()));
         this.okHttpClient = okHttpClient;
         this.shenyuConfig = shenyuConfig;
+        this.compactDiscoveryPayload = httpConfig.isCompactDiscoveryPayload();
         this.start();
     }
 
@@ -189,10 +192,13 @@ public class HttpSyncDataService implements SyncDataService {
         String url = server + Constants.SHENYU_ADMIN_PATH_CONFIGS_FETCH + "?" + StringUtils.removeEnd(params.toString(), "&");
         LOG.info("request configs: [{}]", url);
         String json;
-        Request request = new Request.Builder().url(url)
+        Request.Builder requestBuilder = new Request.Builder().url(url)
                 .addHeader(Constants.X_ACCESS_TOKEN, this.accessTokenManager.getAccessToken())
-                .get()
-                .build();
+                .get();
+        if (this.compactDiscoveryPayload) {
+            requestBuilder.addHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1);
+        }
+        Request request = requestBuilder.build();
         try (Response response = okHttpClient.newCall(request).execute()) {
             if (!response.isSuccessful()) {
                 String message = String.format("fetch config fail from server[%s], http status code[%s]", url, response.code());
@@ -246,6 +252,9 @@ public class HttpSyncDataService implements SyncDataService {
                 .add(Constants.X_ACCESS_TOKEN, this.accessTokenManager.getAccessToken())
                 .add("Content-Type", "application/x-www-form-urlencoded")
                 .add(InstanceTypeConstants.BOOTSTRAP_INSTANCE_INFO, SystemInfoUtils.getSystemInfo());
+        if (this.compactDiscoveryPayload) {
+            headerBuilder.add(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1);
+        }
         int port = boundPort;
         if (port > 0) {
             headerBuilder.add("X-Real-PORT", String.valueOf(port));

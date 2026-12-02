@@ -30,6 +30,7 @@ import org.apache.shenyu.admin.model.vo.NamespaceVO;
 import org.apache.shenyu.admin.service.MachineAccessPolicy;
 import org.apache.shenyu.admin.service.NamespaceService;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
+import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.ConfigData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -40,6 +41,7 @@ import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
+import java.util.Objects;
 
 
 /**
@@ -70,10 +72,12 @@ public class ConfigController {
      *
      * @param groupKeys   the group keys
      * @param namespaceId namespaceId
+     * @param request     HTTP request carrying optional capability headers
      * @return the shenyu result
      */
     @GetMapping("/fetch")
-    public ShenyuAdminResult fetchConfigs(@NotNull final String[] groupKeys, final String namespaceId) {
+    public ShenyuAdminResult fetchConfigs(@NotNull final String[] groupKeys, final String namespaceId,
+                                          final HttpServletRequest request) {
         if (StringUtils.isEmpty(namespaceId)) {
             throw new ShenyuAdminException("namespaceId is null");
         }
@@ -82,9 +86,14 @@ public class ConfigController {
             throw new ShenyuAdminException("namespace is not exist");
         }
         machineAccessPolicy.requireSync(namespaceId);
+        boolean compactDiscovery = Objects.nonNull(request)
+                && Constants.COMPACT_DISCOVERY_PAYLOAD_V1.equals(request.getHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD));
         Map<String, ConfigData<?>> result = Maps.newHashMap();
         for (String groupKey : groupKeys) {
-            ConfigData<?> data = httpLongPollingDataChangedListener.fetchConfig(ConfigGroupEnum.valueOf(groupKey), namespaceId);
+            ConfigGroupEnum group = ConfigGroupEnum.valueOf(groupKey);
+            ConfigData<?> data = group == ConfigGroupEnum.DISCOVER_UPSTREAM && compactDiscovery
+                    ? httpLongPollingDataChangedListener.fetchDiscoveryConfig(namespaceId, true)
+                    : httpLongPollingDataChangedListener.fetchConfig(group, namespaceId);
             result.put(groupKey, data);
         }
         return ShenyuAdminResult.success(ShenyuResultMessage.SUCCESS, result);

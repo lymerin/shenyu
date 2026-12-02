@@ -23,7 +23,11 @@ import org.apache.shenyu.admin.model.vo.NamespaceVO;
 import org.apache.shenyu.admin.service.MachineAccessPolicy;
 import org.apache.shenyu.admin.service.NamespaceService;
 import org.apache.shenyu.admin.utils.ShenyuResultMessage;
+import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.ConfigData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -41,6 +45,8 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
 import java.util.Collections;
 
 import static org.apache.shenyu.common.constant.Constants.SYS_DEFAULT_NAMESPACE_ID;
@@ -99,6 +105,46 @@ public final class ConfigControllerTest {
         // Verify the results
         assertThat(response.getStatus()).isEqualTo(HttpStatus.OK.value());
         verify(machineAccessPolicy).requireSync(SYS_DEFAULT_NAMESPACE_ID);
+    }
+
+    @Test
+    public void testFetchDiscoveryConfigsNegotiatesCompactHeader() throws Exception {
+        DiscoveryUpstreamData upstream = new DiscoveryUpstreamData();
+        upstream.setId("row-1");
+        upstream.setDateCreated(Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 9, 30, 0)));
+        upstream.setDateUpdated(Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 9, 31, 0)));
+        upstream.setDiscoveryHandlerId("handler-1");
+        upstream.setProtocol("http://");
+        upstream.setUrl("10.0.0.1:8080");
+        upstream.setStatus(0);
+        upstream.setWeight(100);
+        upstream.setProps("{}");
+        upstream.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        DiscoverySyncData source = new DiscoverySyncData();
+        source.setSelectorId("sel-1");
+        source.setPluginName("divide");
+        source.setSelectorName("tcp-1");
+        source.setNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+        source.setDiscoveryHandlerId("handler-1");
+        source.setUpstreamDataList(Collections.singletonList(upstream));
+
+        final ConfigData<DiscoverySyncPayload> compactData = new ConfigData<>(
+                "compact-md5", 100L, Collections.singletonList(DiscoverySyncPayload.from(source)));
+        doReturn(compactData).when(mockLongPollingListener).fetchDiscoveryConfig(SYS_DEFAULT_NAMESPACE_ID, true);
+        doReturn(new NamespaceVO()).when(namespaceService).findByNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
+
+        mockMvc.perform(get("/configs/fetch")
+                        .param("groupKeys", new String[]{ConfigGroupEnum.DISCOVER_UPSTREAM.toString()})
+                        .param("namespaceId", SYS_DEFAULT_NAMESPACE_ID)
+                        .header(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1)
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].md5", is("compact-md5")))
+                .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].selectorId", is("sel-1")))
+                .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].discoveryHandlerId").doesNotExist())
+                .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].upstreamDataList[0].id").doesNotExist())
+                .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].upstreamDataList[0].url", is("10.0.0.1:8080")));
+        verify(mockLongPollingListener).fetchDiscoveryConfig(SYS_DEFAULT_NAMESPACE_ID, true);
     }
 
     @Test

@@ -65,6 +65,11 @@ public class HttpSyncProperties {
     private long heartbeatInterval = 10000L;
 
     /**
+     * Opt-in compact Discovery projection for HTTP long-polling clients advertising {@code compact-v1}.
+     */
+    private boolean compactDiscoveryPayload;
+
+    /**
      * Get the fixed coalescing window.
      *
      * @return cache rebuild window
@@ -199,5 +204,23 @@ public class HttpSyncProperties {
      */
     public void setHeartbeatInterval(final long heartbeatInterval) {
         this.heartbeatInterval = heartbeatInterval;
+    }
+
+    /**
+     * Whether HTTP long-polling serves compact Discovery payloads to capable gateways.
+     *
+     * @return true when compact Discovery projection is enabled
+     */
+    public boolean isCompactDiscoveryPayload() {
+        return compactDiscoveryPayload;
+    }
+
+    /**
+     * Enable or disable compact Discovery payloads for HTTP long-polling.
+     *
+     * @param compactDiscoveryPayload whether to enable compact Discovery payloads
+     */
+    public void setCompactDiscoveryPayload(final boolean compactDiscoveryPayload) {
+        this.compactDiscoveryPayload = compactDiscoveryPayload;
     }
 }
