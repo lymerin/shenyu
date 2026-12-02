@@ -10,6 +10,10 @@ Discovery messages at the Admin-to-gateway serialization boundary. It omits the 
 repeated `namespaceId`. The enclosing namespace and selector identities, creation timestamp
 (for warmup), protocol, URL, manual status, weight, and opaque `props` are preserved.
 Empty upstream lists retain their clearing semantics. This is a full runtime item, not a patch.
+On `DELETE` events, compact payloads omit `upstreamDataList` and retain only the selector and
+namespace identity fields required for deletion (`selectorId`, `pluginName`, `selectorName`, `namespaceId`).
+Structured initial synchronization (`MYSELF_SYNC_V2`) embeds compact payloads directly in
+`WebsocketSyncFrameV2` without an extra string-encoding step.
 
 Both Admin and each gateway must opt in. On an audited gateway, set
 `shenyu.sync.websocket.compact-discovery-payload: true` to advertise

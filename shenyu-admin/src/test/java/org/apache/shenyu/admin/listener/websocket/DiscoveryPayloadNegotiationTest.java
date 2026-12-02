@@ -30,6 +30,7 @@ import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.WebsocketSyncFrame;
+import org.apache.shenyu.common.dto.WebsocketSyncFrameV2;
 import org.apache.shenyu.common.enums.DataEventTypeEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.junit.jupiter.api.AfterEach;
@@ -90,7 +91,7 @@ class DiscoveryPayloadNegotiationTest {
         register("namespace", false, legacy);
         register("namespace", true, compact);
         register("other-namespace", true, otherNamespace);
-        DiscoverySyncData data = discovery();
+        final DiscoverySyncData data = discovery();
         final String original = GsonUtils.getInstance().toJson(data);
 
         new WebsocketDataChangedListener(true).onDiscoveryUpstreamChanged(List.of(data), eventType);
@@ -103,7 +104,11 @@ class DiscoveryPayloadNegotiationTest {
         assertEquals(original, GsonUtils.getInstance().toJson(data));
         assertEquals("tcp-route", payload(compact).get("selectorName").getAsString());
         assertEquals("namespace", payload(compact).get("namespaceId").getAsString());
-        assertTrue(payload(compact).getAsJsonArray("upstreamDataList").isEmpty());
+        if (eventType == DataEventTypeEnum.DELETE) {
+            assertFalse(payload(compact).has("upstreamDataList"));
+        } else {
+            assertTrue(payload(compact).getAsJsonArray("upstreamDataList").isEmpty());
+        }
     }
 
     @ParameterizedTest
@@ -203,6 +208,61 @@ class DiscoveryPayloadNegotiationTest {
         ThreadLocalUtils.put("sessionKey", other);
         new WebsocketDataChangedListener(true).onDiscoveryUpstreamChanged(List.of(discovery()), DataEventTypeEnum.MYSELF);
         assertTrue(messages.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void structuredInitialSnapshotUsesV2FrameWithNegotiatedRepresentation(final boolean capable) {
+        ApplicationContext context = mock(ApplicationContext.class);
+        SyncDataService sync = mock(SyncDataService.class);
+        when(context.getBean(ClusterProperties.class)).thenReturn(new ClusterProperties());
+        when(context.getBean(SyncDataService.class)).thenReturn(sync);
+        SpringBeanUtils.getInstance().setApplicationContext(context);
+        List<String> messages = new ArrayList<>();
+        Session session = register("namespace", capable, messages);
+        WebsocketDataChangedListener listener = new WebsocketDataChangedListener(true);
+        when(sync.syncAllByNamespaceId(DataEventTypeEnum.MYSELF, "namespace")).thenAnswer(invocation -> {
+            listener.onDiscoveryUpstreamChanged(List.of(discovery()), DataEventTypeEnum.MYSELF);
+            return true;
+        });
+        String requestId = UUID.randomUUID().toString();
+
+        collector.onMessage(WebsocketSyncFrame.STRUCTURED_SYNC_CAPABILITY, session);
+        collector.onMessage(WebsocketSyncFrame.REQUEST_PREFIX + requestId, session);
+
+        assertEquals(2, messages.size());
+        JsonObject dataFrame = GsonUtils.getInstance().fromJson(messages.get(0), JsonObject.class);
+        assertEquals(WebsocketSyncFrameV2.EVENT_TYPE, dataFrame.get("eventType").getAsString());
+        assertTrue(dataFrame.get("payload").isJsonObject());
+        JsonObject item = dataFrame.getAsJsonObject("payload").getAsJsonArray("data").get(0).getAsJsonObject();
+        assertEquals(!capable, item.has("discoveryHandlerId"));
+        JsonObject endFrame = GsonUtils.getInstance().fromJson(messages.get(1), JsonObject.class);
+        assertEquals(WebsocketSyncFrameV2.EVENT_TYPE, endFrame.get("eventType").getAsString());
+        assertEquals(1, endFrame.get("sequence").getAsInt());
+        assertFalse(endFrame.has("payload"));
+    }
+
+    @Test
+    void compactDeleteOmitsPopulatedUpstreamsWhileLegacyRetainsThem() {
+        List<String> legacy = new ArrayList<>();
+        List<String> compact = new ArrayList<>();
+        register("namespace", false, legacy);
+        register("namespace", true, compact);
+        final DiscoverySyncData data = discovery();
+        DiscoveryUpstreamData upstream = new DiscoveryUpstreamData();
+        upstream.setId("row-1");
+        upstream.setUrl("10.0.0.1:8080");
+        upstream.setProtocol("http://");
+        data.setUpstreamDataList(List.of(upstream));
+
+        new WebsocketDataChangedListener(true).onDiscoveryUpstreamChanged(List.of(data), DataEventTypeEnum.DELETE);
+
+        assertTrue(payload(legacy).has("upstreamDataList"));
+        assertEquals(1, payload(legacy).getAsJsonArray("upstreamDataList").size());
+        assertFalse(payload(compact).has("upstreamDataList"));
+        assertEquals("selector", payload(compact).get("selectorId").getAsString());
+        assertEquals("tcp-route", payload(compact).get("selectorName").getAsString());
+        assertEquals(1, data.getUpstreamDataList().size());
     }
 
     private DiscoverySyncData discovery() {

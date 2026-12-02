@@ -15,10 +15,9 @@
  * limitations under the License.
  */
 
-package org.apache.shenyu.admin.model.dto;
+package org.apache.shenyu.common.dto;
 
-import org.apache.shenyu.common.dto.DiscoverySyncData;
-import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
+import com.fasterxml.jackson.annotation.JsonFormat;
 
 import java.sql.Timestamp;
 import java.util.List;
@@ -26,28 +25,52 @@ import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
- * Gateway-only Discovery projection. Persistence identifiers remain in the Admin event.
+ * Compact gateway-facing projection of {@link DiscoverySyncData}.
+ *
+ * <p>Omits Admin persistence/binding fields ({@code discoveryHandlerId}, per-upstream {@code id},
+ * {@code dateUpdated}, {@code discoveryHandlerId}, and repeated {@code namespaceId}) while
+ * retaining all runtime fields required by built-in gateway handlers without mutating the source
+ * {@link DiscoverySyncData}.</p>
  *
  * @param selectorId selector identity
  * @param pluginName plugin handler identity
- * @param selectorName selector name used by TCP routing
+ * @param selectorName selector name used by TCP routing and deletion identity
  * @param namespaceId namespace identity
- * @param upstreamDataList runtime upstream configuration
+ * @param upstreamDataList runtime upstream configuration, or {@code null} on compact delete payloads
  */
 public record DiscoverySyncPayload(String selectorId, String pluginName, String selectorName,
                                    String namespaceId, List<UpstreamPayload> upstreamDataList) {
 
     /**
-     * Project without mutating the shared event or interpreting plugin-specific props.
+     * Project a full runtime Discovery item without mutating the source object or interpreting
+     * plugin-specific {@code props}.
      *
      * @param data source Discovery data
-     * @return gateway payload
+     * @return compact gateway payload, or {@code null} when {@code data} is {@code null}
      */
     public static DiscoverySyncPayload from(final DiscoverySyncData data) {
+        if (Objects.isNull(data)) {
+            return null;
+        }
         List<UpstreamPayload> upstreams = Objects.isNull(data.getUpstreamDataList()) ? null
                 : data.getUpstreamDataList().stream().map(UpstreamPayload::from).collect(Collectors.toList());
         return new DiscoverySyncPayload(data.getSelectorId(), data.getPluginName(), data.getSelectorName(),
                 data.getNamespaceId(), upstreams);
+    }
+
+    /**
+     * Project a Discovery deletion event, retaining only the identity fields needed to remove
+     * selector upstreams and omitting {@code upstreamDataList}.
+     *
+     * @param data source Discovery data
+     * @return compact deletion payload, or {@code null} when {@code data} is {@code null}
+     */
+    public static DiscoverySyncPayload forDelete(final DiscoverySyncData data) {
+        if (Objects.isNull(data)) {
+            return null;
+        }
+        return new DiscoverySyncPayload(data.getSelectorId(), data.getPluginName(), data.getSelectorName(),
+                data.getNamespaceId(), null);
     }
 
     /**
@@ -60,7 +83,8 @@ public record DiscoverySyncPayload(String selectorId, String pluginName, String 
      * @param weight load-balancing weight
      * @param props opaque plugin metadata
      */
-    public record UpstreamPayload(Timestamp dateCreated, String protocol, String url, int status, int weight, String props) {
+    public record UpstreamPayload(@JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss") Timestamp dateCreated,
+                                  String protocol, String url, int status, int weight, String props) {
 
         private static UpstreamPayload from(final DiscoveryUpstreamData data) {
             return Objects.isNull(data) ? null : new UpstreamPayload(data.getDateCreated(), data.getProtocol(),

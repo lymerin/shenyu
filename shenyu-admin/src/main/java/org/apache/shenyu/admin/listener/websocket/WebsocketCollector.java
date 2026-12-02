@@ -118,6 +118,8 @@ public class WebsocketCollector {
     
     private static final String SESSION_KEY = "sessionKey";
 
+    private static final String NAMESPACE_ID_REQUIRED_MESSAGE = "namespaceId can not be null";
+
     private static final ThreadLocal<InitialSync> INITIAL_SYNC = new ThreadLocal<>();
     
     /**
@@ -340,7 +342,7 @@ public class WebsocketCollector {
             return;
         }
         if (StringUtils.isBlank(namespaceId)) {
-            throw new ShenyuException("namespaceId can not be null");
+            throw new ShenyuException(NAMESPACE_ID_REQUIRED_MESSAGE);
         }
         if (LOG.isInfoEnabled()) {
             // Log bounded delivery metadata instead of reparsing, redacting and re-serializing the whole
@@ -389,7 +391,7 @@ public class WebsocketCollector {
     public static void sendDiscovery(final String namespaceId, final Supplier<String> legacyMessage,
                                      final Supplier<String> compactMessage, final DataEventTypeEnum type) {
         if (StringUtils.isBlank(namespaceId)) {
-            throw new ShenyuException("namespaceId can not be null");
+            throw new ShenyuException(NAMESPACE_ID_REQUIRED_MESSAGE);
         }
         List<Session> recipients;
         if (DataEventTypeEnum.MYSELF == type) {
@@ -411,6 +413,47 @@ public class WebsocketCollector {
             String message = messages.computeIfAbsent(compact, key -> key ? compactMessage.get() : legacyMessage.get());
             sendMessageBySession(recipient, message);
         }
+    }
+
+    /**
+     * Deliver a typed Discovery {@link WebsocketData} using the representation accepted by each
+     * connection. Structured initial synchronization ({@link WebsocketSyncFrameV2}) embeds the
+     * selected payload directly as a JSON value instead of string-escaping it, while broadcast
+     * events serialize each required variant at most once.
+     *
+     * @param namespaceId namespace identity
+     * @param legacyData full Discovery envelope supplier
+     * @param compactData compact-v1 Discovery envelope supplier
+     * @param type event type
+     */
+    public static void sendDiscoveryConfiguration(final String namespaceId,
+                                                  final Supplier<WebsocketData<?>> legacyData,
+                                                  final Supplier<WebsocketData<?>> compactData,
+                                                  final DataEventTypeEnum type) {
+        if (StringUtils.isBlank(namespaceId)) {
+            throw new ShenyuException(NAMESPACE_ID_REQUIRED_MESSAGE);
+        }
+        if (DataEventTypeEnum.MYSELF == type) {
+            Session target = (Session) ThreadLocalUtils.get(SESSION_KEY);
+            if (Objects.isNull(target)) {
+                return;
+            }
+            if (!target.isOpen()) {
+                removeSessionIndexes(target);
+                return;
+            }
+            if (!namespaceId.equals(getNamespaceId(target))) {
+                return;
+            }
+            boolean compact = Boolean.TRUE.equals(target.getUserProperties().get(Constants.X_SHENYU_DISCOVERY_PAYLOAD));
+            WebsocketData<?> data = compact ? compactData.get() : legacyData.get();
+            sendMessageBySession(target, data);
+            return;
+        }
+        sendDiscovery(namespaceId,
+                () -> GsonUtils.getInstance().toJson(legacyData.get()),
+                () -> GsonUtils.getInstance().toJson(compactData.get()),
+                type);
     }
 
     private void reportInstanceInfo(final String message, final Session session) {
@@ -460,7 +503,7 @@ public class WebsocketCollector {
         Session session = (Session) ThreadLocalUtils.get(SESSION_KEY);
         if (isInitialSyncSnapshot(session)) {
             if (StringUtils.isBlank(namespaceId)) {
-                throw new ShenyuException("namespaceId can not be null");
+                throw new ShenyuException(NAMESPACE_ID_REQUIRED_MESSAGE);
             }
             if (!session.isOpen()) {
                 removeSessionIndexes(session);
