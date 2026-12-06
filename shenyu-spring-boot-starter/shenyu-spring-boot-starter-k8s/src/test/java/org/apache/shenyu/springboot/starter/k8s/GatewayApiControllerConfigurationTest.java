@@ -35,7 +35,11 @@ import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.util.generic.GenericKubernetesApi;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
 import org.apache.shenyu.k8s.cache.K8sCacheReadiness;
+import org.apache.shenyu.k8s.discovery.EndpointSliceDiscovery;
 import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoverySupport;
+import org.apache.shenyu.k8s.discovery.KubernetesIpFamilyPolicy;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.k8s.reconciler.GatewayReconciler;
 import org.apache.shenyu.k8s.reconciler.HTTPRouteReconciler;
@@ -141,6 +145,26 @@ public final class GatewayApiControllerConfigurationTest {
                 httpRouteFactory, queue, KubernetesDiscoveryMode.ENDPOINTSLICE);
         Assertions.assertInstanceOf(HttpRouteEndpointSliceHandler.class, handler);
         verify(sliceInformer).addEventHandler(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testHttpRouteEndpointDiscoveryReadsIpFamilyPolicy() {
+        SharedIndexInformer<V1EndpointSlice> sliceInformer = informer();
+        when(httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class)).thenReturn(sliceInformer);
+
+        Environment defaultEnv = mock(Environment.class);
+        ServiceEndpointDiscovery defaultDiscovery = configuration.httpRouteEndpointDiscovery(
+                httpRouteFactory, KubernetesDiscoveryMode.ENDPOINTSLICE, defaultEnv);
+        Assertions.assertEquals(KubernetesIpFamilyPolicy.PRIMARY,
+                ((EndpointSliceDiscovery) defaultDiscovery).getIpFamilyPolicy());
+
+        Environment allEnv = mock(Environment.class);
+        when(allEnv.getProperty(KubernetesDiscoverySupport.IP_FAMILY_POLICY_PROPERTY)).thenReturn("ALL");
+        ServiceEndpointDiscovery allDiscovery = configuration.httpRouteEndpointDiscovery(
+                httpRouteFactory, KubernetesDiscoveryMode.ENDPOINTSLICE, allEnv);
+        Assertions.assertEquals(KubernetesIpFamilyPolicy.ALL,
+                ((EndpointSliceDiscovery) allDiscovery).getIpFamilyPolicy());
     }
 
     @Test

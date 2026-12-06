@@ -123,7 +123,8 @@ public final class EndpointSliceScaleAndLifecycleTest {
         Assertions.assertEquals("uid-0", snap1k.routableEndpoints().get(0).targetUid());
 
         Cache<V1EndpointSlice> cache5k = new Cache<>();
-        EndpointSliceDiscovery discovery5k = new EndpointSliceDiscovery(mockSliceInformer(cache5k, true));
+        SharedIndexInformer<V1EndpointSlice> informer5k = mockSliceInformer(cache5k, true);
+        EndpointSliceDiscovery discovery5kPrimary = new EndpointSliceDiscovery(informer5k);
         for (V1EndpointSlice slice : buildIpv4Slices("svc-5k", 25, 100, 8080, 0)) {
             cache5k.add(slice);
         }
@@ -131,7 +132,12 @@ public final class EndpointSliceScaleAndLifecycleTest {
             cache5k.add(slice);
         }
         V1Service dualStackSvc = buildService("svc-5k", List.of("IPv4", "IPv6"), "http", 80, "http");
-        ServiceEndpointSnapshot snap5k = discovery5k.resolve(NAMESPACE, "svc-5k", dualStackSvc);
+        ServiceEndpointSnapshot primarySnap5k = discovery5kPrimary.resolve(NAMESPACE, "svc-5k", dualStackSvc);
+        Assertions.assertEquals(2500, primarySnap5k.routableEndpoints().size());
+        Assertions.assertEquals(EndpointAddressFamily.IPV4, primarySnap5k.routableEndpoints().get(0).addressFamily());
+
+        EndpointSliceDiscovery discovery5kAll = new EndpointSliceDiscovery(informer5k, KubernetesIpFamilyPolicy.ALL);
+        ServiceEndpointSnapshot snap5k = discovery5kAll.resolve(NAMESPACE, "svc-5k", dualStackSvc);
         Assertions.assertEquals(5000, snap5k.routableEndpoints().size());
         List<ResolvedEndpoint> matchedHttp = snap5k.selectRoutableForPort(
                 dualStackSvc, IngressBackendPort.from(new V1ServiceBackendPort().number(80)), "TCP");

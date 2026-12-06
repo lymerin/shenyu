@@ -22,11 +22,18 @@ import io.kubernetes.client.extended.controller.ControllerManager;
 import io.kubernetes.client.extended.controller.DefaultController;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.SharedInformerFactory;
+import io.kubernetes.client.informer.cache.Cache;
+import io.kubernetes.client.openapi.ApiClient;
 import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1Ingress;
 import io.kubernetes.client.openapi.models.V1Service;
+import io.kubernetes.client.util.generic.GenericKubernetesApi;
+import org.apache.shenyu.k8s.discovery.EndpointSliceDiscovery;
 import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
+import org.apache.shenyu.k8s.discovery.KubernetesDiscoverySupport;
+import org.apache.shenyu.k8s.discovery.KubernetesIpFamilyPolicy;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.reconciler.EndpointsReconciler;
 import org.apache.shenyu.k8s.reconciler.IngressReconciler;
 import org.junit.jupiter.api.Test;
@@ -34,6 +41,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 
 import java.time.Duration;
 import java.util.concurrent.ExecutorService;
@@ -153,6 +161,31 @@ public final class IngressControllerConfigurationTest {
         configuration.ingressControllerLifecycle(controllerManager, executorService);
 
         verifyNoInteractions(controllerManager, executorService);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testServiceEndpointDiscoveryReadsIpFamilyPolicy() {
+        ApiClient apiClient = mock(ApiClient.class);
+        SharedInformerFactory sharedInformerFactory = mock(SharedInformerFactory.class);
+        SharedIndexInformer<V1EndpointSlice> sliceInformer = mock(SharedIndexInformer.class);
+        when(sliceInformer.getIndexer()).thenReturn(new Cache<>());
+        when(sharedInformerFactory.sharedIndexInformerFor(
+                        any(GenericKubernetesApi.class), eq(V1EndpointSlice.class), eq(0L)))
+                .thenReturn(sliceInformer);
+
+        Environment defaultEnv = mock(Environment.class);
+        ServiceEndpointDiscovery defaultDiscovery = configuration.serviceEndpointDiscovery(
+                apiClient, sharedInformerFactory, KubernetesDiscoveryMode.ENDPOINTSLICE, defaultEnv);
+        assertThat(((EndpointSliceDiscovery) defaultDiscovery).getIpFamilyPolicy(),
+                is(KubernetesIpFamilyPolicy.PRIMARY));
+
+        Environment allEnv = mock(Environment.class);
+        when(allEnv.getProperty(KubernetesDiscoverySupport.IP_FAMILY_POLICY_PROPERTY)).thenReturn("ALL");
+        ServiceEndpointDiscovery allDiscovery = configuration.serviceEndpointDiscovery(
+                apiClient, sharedInformerFactory, KubernetesDiscoveryMode.ENDPOINTSLICE, allEnv);
+        assertThat(((EndpointSliceDiscovery) allDiscovery).getIpFamilyPolicy(),
+                is(KubernetesIpFamilyPolicy.ALL));
     }
 
     @Configuration

@@ -38,17 +38,42 @@ public final class EndpointSliceDiscovery implements ServiceEndpointDiscovery {
 
     private final SharedIndexInformer<V1EndpointSlice> sliceInformer;
 
+    private final KubernetesIpFamilyPolicy ipFamilyPolicy;
+
     /**
-     * Create an EndpointSlice discovery view and register the {@code serviceName} secondary index
-     * on the supplied informer (must be called before the informer starts).
+     * Create an EndpointSlice discovery view using {@link KubernetesIpFamilyPolicy#PRIMARY} and
+     * register the {@code serviceName} secondary index on the supplied informer (must be called
+     * before the informer starts).
      *
      * @param sliceInformer EndpointSlice shared index informer
      */
     public EndpointSliceDiscovery(final SharedIndexInformer<V1EndpointSlice> sliceInformer) {
+        this(sliceInformer, KubernetesIpFamilyPolicy.PRIMARY);
+    }
+
+    /**
+     * Create an EndpointSlice discovery view with an explicit IP family policy and register the
+     * {@code serviceName} secondary index on the supplied informer (must be called before the informer starts).
+     *
+     * @param sliceInformer EndpointSlice shared index informer
+     * @param ipFamilyPolicy dual-stack IP family selection policy (null defaults to {@link KubernetesIpFamilyPolicy#PRIMARY})
+     */
+    public EndpointSliceDiscovery(final SharedIndexInformer<V1EndpointSlice> sliceInformer,
+                                  final KubernetesIpFamilyPolicy ipFamilyPolicy) {
         this.sliceInformer = Objects.requireNonNull(sliceInformer, "sliceInformer must not be null");
+        this.ipFamilyPolicy = Objects.nonNull(ipFamilyPolicy) ? ipFamilyPolicy : KubernetesIpFamilyPolicy.PRIMARY;
         if (!sliceInformer.getIndexer().getIndexers().containsKey(SERVICE_NAME_INDEX)) {
             this.sliceInformer.addIndexers(Map.of(SERVICE_NAME_INDEX, EndpointSliceDiscovery::indexServiceKey));
         }
+    }
+
+    /**
+     * Get the configured IP family policy.
+     *
+     * @return IP family policy
+     */
+    public KubernetesIpFamilyPolicy getIpFamilyPolicy() {
+        return ipFamilyPolicy;
     }
 
     /**
@@ -98,7 +123,8 @@ public final class EndpointSliceDiscovery implements ServiceEndpointDiscovery {
             return new ServiceEndpointSnapshot(namespace, serviceName, synced, List.of());
         }
         List<V1EndpointSlice> slices = sliceInformer.getIndexer().byIndex(SERVICE_NAME_INDEX, key);
-        return EndpointSliceAggregator.aggregate(namespace, serviceName, slices, service, synced);
+        return EndpointSliceAggregator.aggregate(namespace, serviceName, slices, service,
+                new EndpointSliceAggregator.AggregationOptions(synced, ipFamilyPolicy));
     }
 
     @Override

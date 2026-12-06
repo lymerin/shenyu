@@ -69,22 +69,48 @@ public final class EndpointSliceAggregator {
                                                     final Collection<V1EndpointSlice> slices,
                                                     final V1Service service,
                                                     final boolean synced) {
-        if (CollectionUtils.isEmpty(slices)) {
-            return new ServiceEndpointSnapshot(namespace, serviceName, synced, List.of());
-        }
-        List<EndpointAddressFamily> allowedFamilies = resolveAllowedFamilies(service);
-        boolean publishNotReady = isPublishNotReadyAddresses(service);
-        String serviceUid = extractServiceUid(service);
+        return aggregate(namespace, serviceName, slices, service,
+                new AggregationOptions(synced, KubernetesIpFamilyPolicy.PRIMARY));
+    }
 
-        Map<EndpointKey, Map<String, Candidate>> groupedByIdentity = new LinkedHashMap<>();
+    /**
+     * Aggregate EndpointSlices for a single Service according to explicit aggregation options.
+     *
+     * @param namespace service namespace
+     * @param serviceName service name
+     * @param slices slices indexed for this Service
+     * @param service optional Service object providing {@code ipFamilies}, {@code publishNotReadyAddresses}, and UID
+     * @param options aggregation options controlling sync flag and dual-stack IP family policy
+     * @return immutable aggregated snapshot
+     */
+    public static ServiceEndpointSnapshot aggregate(final String namespace,
+                                                    final String serviceName,
+                                                    final Collection<V1EndpointSlice> slices,
+                                                    final V1Service service,
+                                                    final AggregationOptions options) {
+        AggregationOptions resolvedOptions = Objects.nonNull(options)
+                ? options : new AggregationOptions(false, KubernetesIpFamilyPolicy.PRIMARY);
+        if (CollectionUtils.isEmpty(slices)) {
+            return new ServiceEndpointSnapshot(namespace, serviceName, resolvedOptions.synced(), List.of());
+        }
+        String serviceUid = extractServiceUid(service);
+        List<V1EndpointSlice> eligibleSlices = new ArrayList<>(slices.size());
         for (V1EndpointSlice slice : slices) {
             if (isEligibleSlice(slice, namespace, serviceName, serviceUid)) {
-                collectSlice(slice, allowedFamilies, publishNotReady, groupedByIdentity);
+                eligibleSlices.add(slice);
             }
+        }
+        List<EndpointAddressFamily> allowedFamilies = resolveAllowedFamilies(
+                service, eligibleSlices, resolvedOptions.ipFamilyPolicy());
+        boolean publishNotReady = isPublishNotReadyAddresses(service);
+
+        Map<EndpointKey, Map<String, Candidate>> groupedByIdentity = new LinkedHashMap<>();
+        for (V1EndpointSlice slice : eligibleSlices) {
+            collectSlice(slice, allowedFamilies, publishNotReady, groupedByIdentity);
         }
         List<Candidate> winners = selectWinners(groupedByIdentity);
         List<ResolvedEndpoint> sorted = sortEndpoints(winners, allowedFamilies);
-        return new ServiceEndpointSnapshot(namespace, serviceName, synced, sorted);
+        return new ServiceEndpointSnapshot(namespace, serviceName, resolvedOptions.synced(), sorted);
     }
 
     private static boolean isEligibleSlice(final V1EndpointSlice slice,
@@ -300,21 +326,46 @@ public final class EndpointSliceAggregator {
         return new EndpointConditions(ready, serving, terminating, routable, publishNotReady);
     }
 
-    private static List<EndpointAddressFamily> resolveAllowedFamilies(final V1Service service) {
-        if (Objects.nonNull(service) && Objects.nonNull(service.getSpec())
-                && CollectionUtils.isNotEmpty(service.getSpec().getIpFamilies())) {
-            List<EndpointAddressFamily> families = new ArrayList<>();
-            for (String rawFamily : service.getSpec().getIpFamilies()) {
-                EndpointAddressFamily family = EndpointAddressFamily.fromKubernetesValue(rawFamily);
-                if (Objects.nonNull(family) && !families.contains(family)) {
-                    families.add(family);
-                }
-            }
-            if (!families.isEmpty()) {
-                return families;
+    private static List<EndpointAddressFamily> resolveAllowedFamilies(final V1Service service,
+                                                                      final List<V1EndpointSlice> eligibleSlices,
+                                                                      final KubernetesIpFamilyPolicy ipFamilyPolicy) {
+        List<EndpointAddressFamily> configured = extractServiceIpFamilies(service);
+        if (!configured.isEmpty()) {
+            return ipFamilyPolicy == KubernetesIpFamilyPolicy.ALL ? configured : List.of(configured.get(0));
+        }
+        if (ipFamilyPolicy == KubernetesIpFamilyPolicy.ALL) {
+            return List.of(EndpointAddressFamily.IPV4, EndpointAddressFamily.IPV6);
+        }
+        return inferPrimaryFamilyFromSlices(eligibleSlices);
+    }
+
+    private static List<EndpointAddressFamily> extractServiceIpFamilies(final V1Service service) {
+        if (Objects.isNull(service) || Objects.isNull(service.getSpec())
+                || CollectionUtils.isEmpty(service.getSpec().getIpFamilies())) {
+            return List.of();
+        }
+        List<EndpointAddressFamily> families = new ArrayList<>();
+        for (String rawFamily : service.getSpec().getIpFamilies()) {
+            EndpointAddressFamily family = EndpointAddressFamily.fromKubernetesValue(rawFamily);
+            if (Objects.nonNull(family) && !families.contains(family)) {
+                families.add(family);
             }
         }
-        return List.of(EndpointAddressFamily.IPV4, EndpointAddressFamily.IPV6);
+        return families;
+    }
+
+    private static List<EndpointAddressFamily> inferPrimaryFamilyFromSlices(final List<V1EndpointSlice> slices) {
+        boolean hasIpv6 = false;
+        for (V1EndpointSlice slice : slices) {
+            EndpointAddressFamily family = EndpointAddressFamily.fromKubernetesValue(slice.getAddressType());
+            if (family == EndpointAddressFamily.IPV4) {
+                return List.of(EndpointAddressFamily.IPV4);
+            }
+            if (family == EndpointAddressFamily.IPV6) {
+                hasIpv6 = true;
+            }
+        }
+        return List.of(hasIpv6 ? EndpointAddressFamily.IPV6 : EndpointAddressFamily.IPV4);
     }
 
     private static List<DiscoveryV1EndpointPort> extractValidPorts(final List<DiscoveryV1EndpointPort> ports) {
@@ -364,6 +415,22 @@ public final class EndpointSliceAggregator {
     private static OffsetDateTime sliceCreationTime(final V1EndpointSlice slice) {
         V1ObjectMeta metadata = slice.getMetadata();
         return Objects.nonNull(metadata) ? metadata.getCreationTimestamp() : null;
+    }
+
+    /**
+     * Options controlling EndpointSlice aggregation behavior.
+     *
+     * @param synced whether the underlying informer has completed initial sync
+     * @param ipFamilyPolicy dual-stack address family selection policy (null defaults to {@link KubernetesIpFamilyPolicy#PRIMARY})
+     */
+    public record AggregationOptions(boolean synced, KubernetesIpFamilyPolicy ipFamilyPolicy) {
+
+        /**
+         * Normalize optional policy defaults.
+         */
+        public AggregationOptions {
+            ipFamilyPolicy = Objects.nonNull(ipFamilyPolicy) ? ipFamilyPolicy : KubernetesIpFamilyPolicy.PRIMARY;
+        }
     }
 
     private record SliceContext(EndpointAddressFamily family,

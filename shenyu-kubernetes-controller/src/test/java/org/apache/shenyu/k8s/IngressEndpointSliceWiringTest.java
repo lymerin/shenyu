@@ -50,6 +50,7 @@ import org.apache.shenyu.k8s.common.IngressConstants;
 import org.apache.shenyu.k8s.common.ServiceIngressRelation;
 import org.apache.shenyu.k8s.discovery.EndpointSliceAggregator;
 import org.apache.shenyu.k8s.discovery.EndpointSliceDiscovery;
+import org.apache.shenyu.k8s.discovery.KubernetesIpFamilyPolicy;
 import org.apache.shenyu.k8s.parser.IngressParser;
 import org.apache.shenyu.k8s.reconciler.EndpointsReconciler;
 import org.apache.shenyu.k8s.reconciler.IngressReconciler;
@@ -156,7 +157,7 @@ public final class IngressEndpointSliceWiringTest {
     public void testDualStackZookeeperSelectsIpv4Endpoint() {
         Cache<V1EndpointSlice> sliceCache = new Cache<>();
         SharedIndexInformer<V1EndpointSlice> sliceInformer = mockSliceInformer(sliceCache, true);
-        final EndpointSliceDiscovery discovery = new EndpointSliceDiscovery(sliceInformer);
+        final EndpointSliceDiscovery discovery = new EndpointSliceDiscovery(sliceInformer, KubernetesIpFamilyPolicy.ALL);
         sliceCache.add(slice("zk-dual-ns", "zk-slice-v4", "zk-svc", "IPv4",
                 List.of(new DiscoveryV1EndpointPort().port(2181).protocol("TCP")),
                 List.of(endpoint("10.20.30.40", "zk-v4", true, true, false))));

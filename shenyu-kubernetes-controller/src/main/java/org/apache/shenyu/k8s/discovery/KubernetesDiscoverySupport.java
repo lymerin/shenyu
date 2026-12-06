@@ -35,6 +35,9 @@ public final class KubernetesDiscoverySupport {
     /** Configuration property controlling backend discovery mode ({@code AUTO | ENDPOINTSLICE | ENDPOINTS}). */
     public static final String DISCOVERY_MODE_PROPERTY = "shenyu.k8s.discovery.mode";
 
+    /** Configuration property controlling EndpointSlice dual-stack address family selection ({@code PRIMARY | ALL}). */
+    public static final String IP_FAMILY_POLICY_PROPERTY = "shenyu.k8s.discovery.ip-family-policy";
+
     private static final Logger LOG = LoggerFactory.getLogger(KubernetesDiscoverySupport.class);
 
     private static final int PROBE_LIMIT = 1;

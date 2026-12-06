@@ -49,6 +49,7 @@ import java.util.Objects;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -180,6 +181,11 @@ public final class EndpointSliceAggregatorTest {
 
     @Test
     public void testDualStackIpv6CanonicalizationAndIpFamiliesFiltering() {
+        assertEquals(KubernetesIpFamilyPolicy.PRIMARY, KubernetesIpFamilyPolicy.parse(null));
+        assertEquals(KubernetesIpFamilyPolicy.PRIMARY, KubernetesIpFamilyPolicy.parse("primary"));
+        assertEquals(KubernetesIpFamilyPolicy.ALL, KubernetesIpFamilyPolicy.parse("all"));
+        assertThrows(IllegalArgumentException.class, () -> KubernetesIpFamilyPolicy.parse("invalid"));
+
         DiscoveryV1EndpointPort httpPort = port("http", 8080, "TCP");
         V1EndpointSlice v4 = slice("demo-v4", "IPv4", List.of(httpPort),
                 List.of(endpoint("10.0.0.1", "uid-1", null)));
@@ -191,21 +197,45 @@ public final class EndpointSliceAggregatorTest {
         V1EndpointSlice fqdn = slice("demo-fqdn", "FQDN", List.of(httpPort),
                 List.of(endpoint("backend.example.com", null, null)));
 
-        // Service declares [IPv6, IPv4] dual-stack order.
-        V1Service dualStack = new V1Service()
+        // PRIMARY policy (default) selects only ipFamilies[0]: [IPv6, IPv4] -> IPv6 only; [IPv4, IPv6] -> IPv4 only.
+        V1Service v6PrimarySvc = new V1Service()
                 .metadata(new V1ObjectMeta().namespace(NS).name(SVC))
                 .spec(new V1ServiceSpec().ipFamilies(List.of("IPv6", "IPv4")));
-        ServiceEndpointSnapshot dualSnap = EndpointSliceAggregator.aggregate(
-                NS, SVC, List.of(v4, v6a, v6b, fqdn), dualStack, true);
-        assertEquals(List.of("[2001:db8::1]:8080", "10.0.0.1:8080"),
-                dualSnap.routableEndpoints().stream().map(ResolvedEndpoint::authority).toList());
+        ServiceEndpointSnapshot v6PrimarySnap = EndpointSliceAggregator.aggregate(
+                NS, SVC, List.of(v4, v6a, v6b, fqdn), v6PrimarySvc, true);
+        assertEquals(List.of("[2001:db8::1]:8080"),
+                v6PrimarySnap.routableEndpoints().stream().map(ResolvedEndpoint::authority).toList());
 
-        // Single-stack IPv4 Service filters out IPv6 slices automatically.
+        V1Service v4PrimarySvc = new V1Service()
+                .metadata(new V1ObjectMeta().namespace(NS).name(SVC))
+                .spec(new V1ServiceSpec().ipFamilies(List.of("IPv4", "IPv6")));
+        ServiceEndpointSnapshot v4PrimarySnap = EndpointSliceAggregator.aggregate(
+                NS, SVC, List.of(v4, v6a, fqdn), v4PrimarySvc, true);
+        assertEquals(List.of("10.0.0.1:8080"),
+                v4PrimarySnap.routableEndpoints().stream().map(ResolvedEndpoint::authority).toList());
+
+        // PRIMARY without Service metadata prefers IPv4 when present, and supports single-stack IPv6 when IPv4 is absent.
+        assertEquals(List.of("10.0.0.1:8080"),
+                EndpointSliceAggregator.aggregate(NS, SVC, List.of(v4, v6a, fqdn), null, true)
+                        .routableEndpoints().stream().map(ResolvedEndpoint::authority).toList());
+        assertEquals(List.of("[2001:db8::1]:8080"),
+                EndpointSliceAggregator.aggregate(NS, SVC, List.of(v6a, v6b, fqdn), null, true)
+                        .routableEndpoints().stream().map(ResolvedEndpoint::authority).toList());
+
+        // Explicit ALL policy emits both families in spec.ipFamilies order.
+        ServiceEndpointSnapshot allDualSnap = EndpointSliceAggregator.aggregate(
+                NS, SVC, List.of(v4, v6a, v6b, fqdn), v6PrimarySvc,
+                new EndpointSliceAggregator.AggregationOptions(true, KubernetesIpFamilyPolicy.ALL));
+        assertEquals(List.of("[2001:db8::1]:8080", "10.0.0.1:8080"),
+                allDualSnap.routableEndpoints().stream().map(ResolvedEndpoint::authority).toList());
+
+        // Single-stack IPv4 Service filters out IPv6 slices under both PRIMARY and ALL.
         V1Service v4Only = new V1Service()
                 .metadata(new V1ObjectMeta().namespace(NS).name(SVC))
                 .spec(new V1ServiceSpec().ipFamilies(List.of("IPv4")));
         ServiceEndpointSnapshot v4Snap = EndpointSliceAggregator.aggregate(
-                NS, SVC, List.of(v4, v6a, fqdn), v4Only, true);
+                NS, SVC, List.of(v4, v6a, fqdn), v4Only,
+                new EndpointSliceAggregator.AggregationOptions(true, KubernetesIpFamilyPolicy.ALL));
         assertEquals(List.of("10.0.0.1:8080"),
                 v4Snap.routableEndpoints().stream().map(ResolvedEndpoint::authority).toList());
     }

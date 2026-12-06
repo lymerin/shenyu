@@ -51,6 +51,7 @@ import org.apache.shenyu.k8s.discovery.EndpointSliceDiscovery;
 import org.apache.shenyu.k8s.discovery.EndpointSliceEventHandler;
 import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
 import org.apache.shenyu.k8s.discovery.KubernetesDiscoverySupport;
+import org.apache.shenyu.k8s.discovery.KubernetesIpFamilyPolicy;
 import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
 import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.IngressPluginDefinition;
@@ -195,20 +196,24 @@ public class IngressControllerConfiguration {
      * @param apiClient apiClient
      * @param sharedInformerFactory sharedInformerFactory
      * @param discoveryMode resolved discovery mode
+     * @param environment Spring environment
      * @return service endpoint discovery
      */
     @Bean
     public ServiceEndpointDiscovery serviceEndpointDiscovery(
             final ApiClient apiClient,
             final SharedInformerFactory sharedInformerFactory,
-            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode) {
+            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode,
+            final Environment environment) {
         if (discoveryMode == KubernetesDiscoveryMode.ENDPOINTSLICE) {
             GenericKubernetesApi<V1EndpointSlice, V1EndpointSliceList> sliceApi = new GenericKubernetesApi<>(
                     V1EndpointSlice.class, V1EndpointSliceList.class,
                     "discovery.k8s.io", CORE_API_VERSION, "endpointslices", apiClient);
             SharedIndexInformer<V1EndpointSlice> sliceInformer =
                     sharedInformerFactory.sharedIndexInformerFor(sliceApi, V1EndpointSlice.class, 0);
-            return new EndpointSliceDiscovery(sliceInformer);
+            KubernetesIpFamilyPolicy ipFamilyPolicy = KubernetesIpFamilyPolicy.parse(
+                    environment.getProperty(KubernetesDiscoverySupport.IP_FAMILY_POLICY_PROPERTY));
+            return new EndpointSliceDiscovery(sliceInformer, ipFamilyPolicy);
         }
         GenericKubernetesApi<V1Endpoints, V1EndpointsList> endpointsApi = new GenericKubernetesApi<>(
                 V1Endpoints.class, V1EndpointsList.class, "", CORE_API_VERSION, "endpoints", apiClient);

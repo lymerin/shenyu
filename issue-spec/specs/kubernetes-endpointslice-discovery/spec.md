@@ -30,7 +30,7 @@ Proposal Issues:
 
 ### Requirement: Discover Kubernetes Gateway API backends via EndpointSlice with lifecycle admission and fallback modes
 
-Gateway API backend discovery MUST resolve Service endpoints through `discovery.k8s.io/v1` `EndpointSlice` resources by default on Kubernetes >= 1.21, controlled by `shenyu.k8s.discovery.mode` (`AUTO` default, `ENDPOINTSLICE`, `ENDPOINTS`). Endpoints MUST be aggregated deterministically across slices owned by the current Service UID, normalized for IPv4/IPv6 according to `Service.spec.ipFamilies`, mapped onto `#8042` `draining`/`notReady` admission flags and `instanceId`, and published without spurious downstream churn or synthetic tombstone resurrection.
+Gateway API backend discovery MUST resolve Service endpoints through `discovery.k8s.io/v1` `EndpointSlice` resources by default on Kubernetes >= 1.21, controlled by `shenyu.k8s.discovery.mode` (`AUTO` default, `ENDPOINTSLICE`, `ENDPOINTS`). Endpoints MUST be aggregated deterministically across slices owned by the current Service UID, normalized for IPv4/IPv6 according to `Service.spec.ipFamilies` and `shenyu.k8s.discovery.ip-family-policy` (`PRIMARY` default selecting the primary family `ipFamilies[0]` to preserve one-endpoint-per-Pod semantics, or opt-in `ALL` publishing all configured families), mapped onto `#8042` `draining`/`notReady` admission flags and `instanceId`, and published without spurious downstream churn or synthetic tombstone resurrection.
 
 #### Scenario: Startup discovery mode probing and fallback
 

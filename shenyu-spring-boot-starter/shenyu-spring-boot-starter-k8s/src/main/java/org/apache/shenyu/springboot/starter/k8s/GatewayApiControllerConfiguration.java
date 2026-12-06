@@ -53,6 +53,7 @@ import org.apache.shenyu.k8s.common.GatewayApiCrdVerifier;
 import org.apache.shenyu.k8s.discovery.EndpointSliceDiscovery;
 import org.apache.shenyu.k8s.discovery.KubernetesDiscoveryMode;
 import org.apache.shenyu.k8s.discovery.KubernetesDiscoverySupport;
+import org.apache.shenyu.k8s.discovery.KubernetesIpFamilyPolicy;
 import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
 import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
@@ -358,16 +359,20 @@ public class GatewayApiControllerConfiguration {
      *
      * @param httpRouteFactory the HTTPRoute and core resource SharedInformerFactory
      * @param discoveryMode resolved backend discovery mode
+     * @param environment Spring environment
      * @return service endpoint discovery
      */
     @Bean("httpRouteEndpointDiscovery")
     public ServiceEndpointDiscovery httpRouteEndpointDiscovery(
             @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory,
-            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode) {
+            @Qualifier("k8s-discovery-mode") final KubernetesDiscoveryMode discoveryMode,
+            final Environment environment) {
         if (discoveryMode == KubernetesDiscoveryMode.ENDPOINTSLICE) {
             SharedIndexInformer<V1EndpointSlice> sliceInformer =
                     httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
-            return new EndpointSliceDiscovery(sliceInformer);
+            KubernetesIpFamilyPolicy ipFamilyPolicy = KubernetesIpFamilyPolicy.parse(
+                    environment.getProperty(KubernetesDiscoverySupport.IP_FAMILY_POLICY_PROPERTY));
+            return new EndpointSliceDiscovery(sliceInformer, ipFamilyPolicy);
         }
         SharedIndexInformer<V1Endpoints> endpointsInformer =
                 httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
