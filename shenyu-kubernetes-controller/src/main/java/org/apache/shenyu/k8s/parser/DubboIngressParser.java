@@ -195,10 +195,7 @@ public class DubboIngressParser implements K8sResourceParser<V1Ingress> {
         ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(namespace, serviceName, service);
         List<ResolvedEndpoint> routable = Objects.isNull(backendPort)
                 ? Collections.emptyList()
-                : snapshot.selectRoutableForPort(service, backendPort, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        if (routable.isEmpty() && Objects.isNull(service) && Objects.nonNull(backendPort)) {
-            routable = snapshot.selectRoutableForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        }
+                : snapshot.selectRoutableForIngressPort(service, backendPort, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
         if (routable.isEmpty()) {
             throw new EndpointsUnavailableException(namespace, serviceName);
         }

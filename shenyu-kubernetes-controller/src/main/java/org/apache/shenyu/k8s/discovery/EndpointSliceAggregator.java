@@ -353,7 +353,7 @@ public final class EndpointSliceAggregator {
     }
 
     private static String extractTargetUid(final V1ObjectReference targetRef) {
-        return Objects.isNull(targetRef) ? null : StringUtils.trimToNull(targetRef.getUid());
+        return Objects.isNull(targetRef) ? null : ResolvedEndpoint.sanitizeTargetUid(targetRef.getUid());
     }
 
     private static String sliceName(final V1EndpointSlice slice) {

@@ -45,6 +45,11 @@ public record ResolvedEndpoint(String normalizedAddress,
                                boolean routable,
                                String targetUid) implements Comparable<ResolvedEndpoint> {
 
+    /**
+     * Maximum accepted length for {@code targetRef.uid} / {@code instanceId}.
+     */
+    public static final int MAX_TARGET_UID_LENGTH = 128;
+
     private static final Comparator<ResolvedEndpoint> CANONICAL_ORDER = Comparator
             .comparing(ResolvedEndpoint::addressFamily)
             .thenComparing(ResolvedEndpoint::normalizedAddress)
@@ -96,5 +101,38 @@ public record ResolvedEndpoint(String normalizedAddress,
     @Override
     public int compareTo(final ResolvedEndpoint other) {
         return CANONICAL_ORDER.compare(this, other);
+    }
+
+    /**
+     * Validate and normalize an endpoint {@code targetRef.uid} used as {@code instanceId}.
+     * Rejects blank, oversized, or delimiter/whitespace/non-ASCII strings by returning {@code null}.
+     *
+     * @param rawUid raw {@code targetRef.uid} value
+     * @return sanitized identifier, or {@code null} when absent or invalid
+     */
+    public static String sanitizeTargetUid(final String rawUid) {
+        if (Objects.isNull(rawUid)) {
+            return null;
+        }
+        String trimmed = rawUid.trim();
+        if (trimmed.isEmpty() || trimmed.length() > MAX_TARGET_UID_LENGTH) {
+            return null;
+        }
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (!isAllowedTargetUidChar(trimmed.charAt(i))) {
+                return null;
+            }
+        }
+        return trimmed;
+    }
+
+    private static boolean isAllowedTargetUidChar(final char ch) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+            return true;
+        }
+        if (ch >= '0' && ch <= '9') {
+            return true;
+        }
+        return ch == '.' || ch == '_' || ch == '-';
     }
 }

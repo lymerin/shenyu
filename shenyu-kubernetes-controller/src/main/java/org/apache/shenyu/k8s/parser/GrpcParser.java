@@ -186,11 +186,8 @@ public class GrpcParser implements K8sResourceParser<V1Ingress> {
         Lister<V1Service> nsLister = Objects.nonNull(serviceLister) ? serviceLister.namespace(namespace) : null;
         V1Service service = Objects.nonNull(nsLister) ? nsLister.get(serviceName) : null;
         ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(namespace, serviceName, service);
-        List<ResolvedEndpoint> routable = snapshot.selectRoutableForPort(service, backendPort,
+        List<ResolvedEndpoint> routable = snapshot.selectRoutableForIngressPort(service, backendPort,
                 ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        if (routable.isEmpty() && Objects.isNull(service)) {
-            routable = snapshot.selectRoutableForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        }
         for (ResolvedEndpoint endpoint : routable) {
             upstreamList.add(GrpcUpstream.builder()
                     .upstreamUrl(endpoint.authority())

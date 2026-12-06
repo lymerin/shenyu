@@ -61,7 +61,7 @@ public final class DiscoveryUpstreamConverter {
             return false;
         }
         return endpoints.stream().anyMatch(endpoint ->
-                !endpoint.routable() || Objects.nonNull(endpoint.targetUid()));
+                !endpoint.routable() || Objects.nonNull(ResolvedEndpoint.sanitizeTargetUid(endpoint.targetUid())));
     }
 
     /**
@@ -89,8 +89,9 @@ public final class DiscoveryUpstreamConverter {
             // Covers both !ready/!terminating and terminating/!serving so non-routable endpoints never admit new traffic.
             props.put(PROP_NOT_READY, TRUE_STR);
         }
-        if (Objects.nonNull(endpoint.targetUid())) {
-            props.put(PROP_INSTANCE_ID, endpoint.targetUid());
+        String sanitizedUid = ResolvedEndpoint.sanitizeTargetUid(endpoint.targetUid());
+        if (Objects.nonNull(sanitizedUid)) {
+            props.put(PROP_INSTANCE_ID, sanitizedUid);
         }
         data.setProps(GsonUtils.getInstance().toJson(props));
         Timestamp epoch = new Timestamp(0L);

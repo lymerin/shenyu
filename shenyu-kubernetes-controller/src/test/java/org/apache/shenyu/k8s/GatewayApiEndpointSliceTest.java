@@ -100,38 +100,68 @@ public final class GatewayApiEndpointSliceTest {
         Assertions.assertEquals(KubernetesDiscoveryMode.ENDPOINTS, KubernetesDiscoveryMode.parse("endpoints"));
         Assertions.assertThrows(IllegalArgumentException.class, () -> KubernetesDiscoveryMode.parse("invalid"));
 
+        KubernetesDiscoverySupport.ProbeRetryPolicy fastPolicy =
+                new KubernetesDiscoverySupport.ProbeRetryPolicy(4, 0L, millis -> { });
+
         Assertions.assertEquals(KubernetesDiscoveryMode.ENDPOINTSLICE,
                 KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> { }));
 
+        AtomicInteger forbiddenCalls = new AtomicInteger();
         Assertions.assertEquals(KubernetesDiscoveryMode.ENDPOINTS,
                 KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> {
+                    forbiddenCalls.incrementAndGet();
                     throw new ApiException(403, "Forbidden");
-                }));
+                }, fastPolicy));
+        Assertions.assertEquals(1, forbiddenCalls.get());
 
+        AtomicInteger notFoundCalls = new AtomicInteger();
         Assertions.assertEquals(KubernetesDiscoveryMode.ENDPOINTS,
                 KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> {
+                    notFoundCalls.incrementAndGet();
                     throw new ApiException(404, "Not Found");
-                }));
+                }, fastPolicy));
+        Assertions.assertEquals(1, notFoundCalls.get());
 
-        Assertions.assertThrows(IllegalStateException.class,
-                () -> KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> {
-                    throw new ApiException(503, "Service Unavailable");
-                }));
+        // AUTO retries transient failures and succeeds once the API server recovers.
+        AtomicInteger flakyCalls = new AtomicInteger();
+        Assertions.assertEquals(KubernetesDiscoveryMode.ENDPOINTSLICE,
+                KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> {
+                    if (flakyCalls.incrementAndGet() < 3) {
+                        throw new ApiException(503, "Service Unavailable");
+                    }
+                }, fastPolicy));
+        Assertions.assertEquals(3, flakyCalls.get());
 
-        Assertions.assertThrows(IllegalStateException.class,
-                () -> KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> {
-                    throw new ApiException(429, "Too Many Requests");
-                }));
+        // AUTO falls back to legacy Endpoints rather than aborting startup if transient failures persist.
+        for (ApiException transientFailure : List.of(
+                new ApiException(503, "Service Unavailable"),
+                new ApiException(429, "Too Many Requests"),
+                new ApiException(401, "Unauthorized"),
+                new ApiException(new RuntimeException("connection timed out")))) {
+            AtomicInteger attempts = new AtomicInteger();
+            Assertions.assertEquals(KubernetesDiscoveryMode.ENDPOINTS,
+                    KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> {
+                        attempts.incrementAndGet();
+                        throw transientFailure;
+                    }, fastPolicy));
+            Assertions.assertEquals(4, attempts.get());
+        }
 
-        Assertions.assertThrows(IllegalStateException.class,
-                () -> KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.AUTO, () -> {
-                    throw new ApiException(new RuntimeException("connection timed out"));
-                }));
-
+        AtomicInteger explicitNotFoundCalls = new AtomicInteger();
         Assertions.assertThrows(IllegalStateException.class,
                 () -> KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.ENDPOINTSLICE, () -> {
+                    explicitNotFoundCalls.incrementAndGet();
                     throw new ApiException(404, "Not Found");
-                }));
+                }, fastPolicy));
+        Assertions.assertEquals(1, explicitNotFoundCalls.get());
+
+        AtomicInteger explicitTransientCalls = new AtomicInteger();
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> KubernetesDiscoverySupport.resolveMode(KubernetesDiscoveryMode.ENDPOINTSLICE, () -> {
+                    explicitTransientCalls.incrementAndGet();
+                    throw new ApiException(503, "Service Unavailable");
+                }, fastPolicy));
+        Assertions.assertEquals(4, explicitTransientCalls.get());
 
         AtomicInteger probeCalls = new AtomicInteger();
         Assertions.assertEquals(KubernetesDiscoveryMode.ENDPOINTS,

@@ -139,8 +139,8 @@ public class EndpointsReconciler implements Reconciler {
         V1Service service = findService(request.getNamespace(), request.getName());
         ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(request.getNamespace(), request.getName(), service);
 
-        updateSelectors(ingressList, snapshot, service, PluginEnum.DIVIDE.getName());
-        updateSelectors(ingressList, snapshot, service, PluginEnum.WEB_SOCKET.getName());
+        updateSelectors(ingressList, snapshot, service, request.getName(), PluginEnum.DIVIDE.getName());
+        updateSelectors(ingressList, snapshot, service, request.getName(), PluginEnum.WEB_SOCKET.getName());
         LOG.info("Update selector for endpoint {}", request);
 
         return new Result(false);
@@ -154,6 +154,7 @@ public class EndpointsReconciler implements Reconciler {
     private void updateSelectors(final List<ServiceIngressRelation> ingressList,
                                  final ServiceEndpointSnapshot snapshot,
                                  final V1Service service,
+                                 final String serviceName,
                                  final String pluginName) {
         if (!ENDPOINT_UPSTREAM_PLUGINS.contains(pluginName)) {
             return;
@@ -164,7 +165,7 @@ public class EndpointsReconciler implements Reconciler {
         }
         for (ServiceIngressRelation relation : ingressList) {
             List<String> selectorIdList = IngressSelectorCache.getInstance()
-                    .get(relation.getIngressNamespace(), relation.getIngressName(), pluginName);
+                    .getByService(relation.getIngressNamespace(), relation.getIngressName(), pluginName, serviceName);
             if (CollectionUtils.isEmpty(selectorIdList)) {
                 continue;
             }
@@ -178,12 +179,7 @@ public class EndpointsReconciler implements Reconciler {
     private List<ResolvedEndpoint> selectEndpoints(final ServiceEndpointSnapshot snapshot,
                                                    final V1Service service,
                                                    final IngressBackendPort backendPort) {
-        List<ResolvedEndpoint> matched = snapshot.selectForPort(service, backendPort,
-                ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        if (matched.isEmpty() && Objects.isNull(service)) {
-            matched = snapshot.selectForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        }
-        return matched;
+        return snapshot.selectForIngressPort(service, backendPort, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
     }
 
     private void applySelectorPayload(final List<SelectorData> totalSelectors,

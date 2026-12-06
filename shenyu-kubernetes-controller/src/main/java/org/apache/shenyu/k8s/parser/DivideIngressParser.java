@@ -214,12 +214,16 @@ public class DivideIngressParser implements K8sResourceParser<V1Ingress> {
                 .continued(true)
                 .conditionList(conditionList).build();
         ResolvedUpstreamSet resolved = resolveUpstreamSet(path.getBackend(), namespace, annotations);
+        String backendServiceName = Objects.nonNull(resolved.serviceName())
+                ? resolved.serviceName() : extractServiceName(path.getBackend());
         if (resolved.upstreams().isEmpty() && !defaultUpstream.upstreams().isEmpty()) {
             resolved = defaultUpstream;
+            backendServiceName = defaultUpstream.serviceName();
         }
         selectorData.setHandle(GsonUtils.getInstance().toJson(resolved.upstreams()));
         RuleData ruleData = buildDivideRuleData(pathPath, conditionList, annotations);
-        return new IngressConfiguration(selectorData, Arrays.asList(ruleData), null, resolved.discoveryUpstreams());
+        return new IngressConfiguration(selectorData, Arrays.asList(ruleData), null,
+                resolved.discoveryUpstreams(), backendServiceName);
     }
 
     private List<ConditionData> buildPathConditions(final ConditionData hostCondition,
@@ -271,34 +275,31 @@ public class DivideIngressParser implements K8sResourceParser<V1Ingress> {
 
     private ResolvedUpstreamSet resolveUpstreamSet(final V1IngressBackend backend, final String namespace,
                                                    final Map<String, String> annotations) {
-        if (Objects.isNull(backend) || Objects.isNull(backend.getService())
-                || Objects.isNull(backend.getService().getName())) {
+        String serviceName = extractServiceName(backend);
+        if (Objects.isNull(serviceName)) {
             return ResolvedUpstreamSet.EMPTY;
         }
         V1IngressServiceBackend serviceBackend = backend.getService();
         IngressBackendPort backendPort = IngressBackendPort.from(serviceBackend.getPort());
         if (Objects.isNull(backendPort)) {
-            return ResolvedUpstreamSet.EMPTY;
+            return new ResolvedUpstreamSet(serviceName, Collections.emptyList(), null);
         }
-        String serviceName = serviceBackend.getName();
         V1Service service = findService(namespace, serviceName);
         ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(namespace, serviceName, service);
         if (snapshot.endpoints().isEmpty()) {
             LOG.info("Endpoints {} not found for divide upstream", serviceName);
-            return ResolvedUpstreamSet.EMPTY;
+            return new ResolvedUpstreamSet(serviceName, Collections.emptyList(), null);
         }
-        List<ResolvedEndpoint> matched = snapshot.selectForPort(service, backendPort,
+        List<ResolvedEndpoint> matched = snapshot.selectForIngressPort(service, backendPort,
                 ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        if (matched.isEmpty() && Objects.isNull(service)) {
-            matched = snapshot.selectForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        }
-        return buildUpstreamSet(matched, annotations);
+        return buildUpstreamSet(serviceName, matched, annotations);
     }
 
-    private ResolvedUpstreamSet buildUpstreamSet(final List<ResolvedEndpoint> matched,
+    private ResolvedUpstreamSet buildUpstreamSet(final String serviceName,
+                                                 final List<ResolvedEndpoint> matched,
                                                  final Map<String, String> annotations) {
         if (matched.isEmpty()) {
-            return ResolvedUpstreamSet.EMPTY;
+            return new ResolvedUpstreamSet(serviceName, Collections.emptyList(), null);
         }
         boolean hasRichMetadata = DiscoveryUpstreamConverter.hasLifecycleMetadata(matched);
         List<DivideUpstream> upstreams = new ArrayList<>();
@@ -322,7 +323,12 @@ public class DivideIngressParser implements K8sResourceParser<V1Ingress> {
                         endpoint, protocol, DEFAULT_WEIGHT));
             }
         }
-        return new ResolvedUpstreamSet(upstreams, discoveryUpstreams);
+        return new ResolvedUpstreamSet(serviceName, upstreams, discoveryUpstreams);
+    }
+
+    private String extractServiceName(final V1IngressBackend backend) {
+        return Objects.nonNull(backend) && Objects.nonNull(backend.getService())
+                ? backend.getService().getName() : null;
     }
 
     private IngressConfiguration getDefaultRouteConfig(final ResolvedUpstreamSet divideUpstream, final Map<String, String> annotations) {
@@ -366,7 +372,7 @@ public class DivideIngressParser implements K8sResourceParser<V1Ingress> {
                 .sort(Integer.MAX_VALUE).build();
 
         return new IngressConfiguration(selectorData, Arrays.asList(ruleData), null,
-                divideUpstream.discoveryUpstreams());
+                divideUpstream.discoveryUpstreams(), divideUpstream.serviceName());
     }
 
     private V1Service findService(final String namespace, final String serviceName) {
@@ -374,9 +380,10 @@ public class DivideIngressParser implements K8sResourceParser<V1Ingress> {
         return Objects.nonNull(nsLister) ? nsLister.get(serviceName) : null;
     }
 
-    private record ResolvedUpstreamSet(List<DivideUpstream> upstreams,
+    private record ResolvedUpstreamSet(String serviceName,
+                                       List<DivideUpstream> upstreams,
                                        List<DiscoveryUpstreamData> discoveryUpstreams) {
 
-        private static final ResolvedUpstreamSet EMPTY = new ResolvedUpstreamSet(Collections.emptyList(), null);
+        private static final ResolvedUpstreamSet EMPTY = new ResolvedUpstreamSet(null, Collections.emptyList(), null);
     }
 }

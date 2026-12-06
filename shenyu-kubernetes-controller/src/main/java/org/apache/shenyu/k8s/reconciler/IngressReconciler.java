@@ -59,6 +59,7 @@ import org.apache.shenyu.k8s.common.IngressUtils;
 import org.apache.shenyu.k8s.common.ServiceIngressRelation;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
 import org.apache.shenyu.k8s.discovery.DiscoveryUpstreamConverter;
+import org.apache.shenyu.k8s.discovery.EndpointAddressFamily;
 import org.apache.shenyu.k8s.discovery.LegacyEndpointsDiscovery;
 import org.apache.shenyu.k8s.discovery.ResolvedEndpoint;
 import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
@@ -344,11 +345,13 @@ public class IngressReconciler implements Reconciler {
             if (Objects.nonNull(discovery)) {
                 V1Service service = findService(request.getNamespace(), zookeeperK8sIpUrl);
                 ServiceEndpointSnapshot snapshot = discovery.resolve(request.getNamespace(), zookeeperK8sIpUrl, service);
-                List<ResolvedEndpoint> routable = snapshot.routableEndpoints();
-                if (routable.isEmpty()) {
-                    LOG.info("Cannot find endpoints for zookeeper service {} in namespace {}", zookeeperK8sIpUrl, request.getNamespace());
+                List<ResolvedEndpoint> ipv4Routable = snapshot.routableEndpoints().stream()
+                        .filter(endpoint -> endpoint.addressFamily() == EndpointAddressFamily.IPV4)
+                        .toList();
+                if (ipv4Routable.isEmpty()) {
+                    LOG.info("Cannot find IPv4 endpoints for zookeeper service {} in namespace {}", zookeeperK8sIpUrl, request.getNamespace());
                 } else {
-                    zookeeperUrl = routable.get(routable.size() - 1).normalizedAddress();
+                    zookeeperUrl = ipv4Routable.get(ipv4Routable.size() - 1).normalizedAddress();
                 }
             }
         }
@@ -520,7 +523,8 @@ public class IngressReconciler implements Reconciler {
                 Objects.requireNonNull(v1Ingress.getMetadata()).getNamespace(),
                 v1Ingress.getMetadata().getName(),
                 pluginName,
-                selectorData.getId()
+                selectorData.getId(),
+                routeConfig.getBackendServiceName()
         );
     }
 
@@ -568,7 +572,8 @@ public class IngressReconciler implements Reconciler {
                             Objects.requireNonNull(v1Ingress.getMetadata()).getNamespace(),
                             v1Ingress.getMetadata().getName(),
                             pluginName,
-                            selectorData.getId()
+                            selectorData.getId(),
+                            configurationPair.getLeft().getRight()
                     );
                 }
             }
@@ -632,10 +637,11 @@ public class IngressReconciler implements Reconciler {
         String namespace = Objects.requireNonNull(v1Ingress.getMetadata()).getNamespace();
         String ingressName = v1Ingress.getMetadata().getName();
         List<ResolvedEndpoint> matched = selectServiceEndpoints(discovery, namespace, serviceEntry);
-        if (matched.isEmpty()) {
+        if (matched.isEmpty() && !discovery.hasSynced()) {
             return;
         }
-        List<String> selectorIdList = IngressSelectorCache.getInstance().get(namespace, ingressName, pluginName);
+        List<String> selectorIdList = IngressSelectorCache.getInstance()
+                .getByService(namespace, ingressName, pluginName, serviceEntry.getKey());
         List<SelectorData> totalSelectors = shenyuCacheRepository.findSelectorDataList(pluginName);
         if (CollectionUtils.isEmpty(selectorIdList) || CollectionUtils.isEmpty(totalSelectors)) {
             return;
@@ -648,12 +654,8 @@ public class IngressReconciler implements Reconciler {
                                                           final Map.Entry<String, IngressBackendPort> serviceEntry) {
         V1Service service = findService(namespace, serviceEntry.getKey());
         ServiceEndpointSnapshot snapshot = discovery.resolve(namespace, serviceEntry.getKey(), service);
-        List<ResolvedEndpoint> matched = snapshot.selectForPort(service, serviceEntry.getValue(),
+        return snapshot.selectForIngressPort(service, serviceEntry.getValue(),
                 ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        if (matched.isEmpty() && Objects.isNull(service)) {
-            matched = snapshot.selectForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        }
-        return matched;
     }
 
     private void applyUpdatedEndpoints(final List<SelectorData> totalSelectors,

@@ -131,8 +131,7 @@ public final class LegacyEndpointsDiscovery implements ServiceEndpointDiscovery 
             if (Objects.isNull(normalized)) {
                 continue;
             }
-            String uid = Objects.nonNull(address.getTargetRef())
-                    ? StringUtils.trimToNull(address.getTargetRef().getUid()) : null;
+            String uid = extractTargetUid(address);
             ResolvedEndpoint resolved = new ResolvedEndpoint(
                     normalized, family, 0, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL,
                     ready, ready, false, routable, uid);
@@ -159,8 +158,7 @@ public final class LegacyEndpointsDiscovery implements ServiceEndpointDiscovery 
             if (Objects.isNull(normalized)) {
                 continue;
             }
-            String uid = Objects.nonNull(address.getTargetRef())
-                    ? StringUtils.trimToNull(address.getTargetRef().getUid()) : null;
+            String uid = extractTargetUid(address);
             for (CoreV1EndpointPort port : ports) {
                 String protocol = ServiceEndpointSnapshot.normalizeProtocol(port.getProtocol());
                 String portName = StringUtils.trimToNull(port.getName());
@@ -171,6 +169,12 @@ public final class LegacyEndpointsDiscovery implements ServiceEndpointDiscovery 
                 deduplicated.merge(key, resolved, EndpointSliceAggregator::mergeDuplicate);
             }
         }
+    }
+
+    private String extractTargetUid(final V1EndpointAddress address) {
+        return Objects.nonNull(address.getTargetRef())
+                ? ResolvedEndpoint.sanitizeTargetUid(address.getTargetRef().getUid())
+                : null;
     }
 
     private record EndpointKey(String normalizedAddress, int port, String protocol, String portName) {

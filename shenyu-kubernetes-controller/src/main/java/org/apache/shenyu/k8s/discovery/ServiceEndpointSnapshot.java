@@ -174,6 +174,49 @@ public final class ServiceEndpointSnapshot {
                 .toList();
     }
 
+    /**
+     * Select endpoints for Kubernetes Ingress backends, preserving legacy
+     * {@link IngressBackendPort#selectEndpointPort} fallback when {@code Service.spec.ports}
+     * does not match the requested backend port (for example, an Ingress targeting a container
+     * port directly, or falling back to the first endpoint port of the protocol).
+     *
+     * @param service optional Service object
+     * @param backendPort requested backend port, or {@code null}
+     * @param protocol transport protocol (defaults to {@code TCP})
+     * @return deduplicated endpoints for the matched or fallback port
+     */
+    public List<ResolvedEndpoint> selectForIngressPort(final V1Service service,
+                                                       final IngressBackendPort backendPort,
+                                                       final String protocol) {
+        List<ResolvedEndpoint> matched = selectForPort(service, backendPort, protocol);
+        if (!matched.isEmpty()) {
+            return matched;
+        }
+        if (Objects.nonNull(service) && Objects.nonNull(backendPort)) {
+            matched = selectForPort(null, backendPort, protocol);
+            if (!matched.isEmpty()) {
+                return matched;
+            }
+        }
+        return selectForPort(null, null, protocol);
+    }
+
+    /**
+     * Select routable endpoints for Kubernetes Ingress backends using {@link #selectForIngressPort}.
+     *
+     * @param service optional Service object
+     * @param backendPort requested backend port, or {@code null}
+     * @param protocol transport protocol (defaults to {@code TCP})
+     * @return deduplicated routable endpoints
+     */
+    public List<ResolvedEndpoint> selectRoutableForIngressPort(final V1Service service,
+                                                               final IngressBackendPort backendPort,
+                                                               final String protocol) {
+        return selectForIngressPort(service, backendPort, protocol).stream()
+                .filter(ResolvedEndpoint::routable)
+                .toList();
+    }
+
     private PortMatcher buildPortMatcher(final V1Service service,
                                          final IngressBackendPort backendPort,
                                          final String protocol) {

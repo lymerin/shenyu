@@ -34,6 +34,8 @@ public class IngressConfiguration {
 
     private final List<DiscoveryUpstreamData> discoveryUpstreams;
 
+    private final String backendServiceName;
+
     /**
      * constructor.
      * @param selectorData selectorData
@@ -41,7 +43,7 @@ public class IngressConfiguration {
      * @param metaDataList metaData
      */
     public IngressConfiguration(final SelectorData selectorData, final List<RuleData> ruleDataList, final List<MetaData> metaDataList) {
-        this(selectorData, ruleDataList, metaDataList, null);
+        this(selectorData, ruleDataList, metaDataList, null, null);
     }
 
     /**
@@ -56,10 +58,28 @@ public class IngressConfiguration {
                                 final List<RuleData> ruleDataList,
                                 final List<MetaData> metaDataList,
                                 final List<DiscoveryUpstreamData> discoveryUpstreams) {
+        this(selectorData, ruleDataList, metaDataList, discoveryUpstreams, null);
+    }
+
+    /**
+     * Constructor carrying explicit discovery upstream entries and the owning backend Service name.
+     *
+     * @param selectorData selectorData
+     * @param ruleDataList ruleData
+     * @param metaDataList metaData
+     * @param discoveryUpstreams optional explicit discovery upstream entries
+     * @param backendServiceName backend Kubernetes Service name owning this selector, or {@code null}
+     */
+    public IngressConfiguration(final SelectorData selectorData,
+                                final List<RuleData> ruleDataList,
+                                final List<MetaData> metaDataList,
+                                final List<DiscoveryUpstreamData> discoveryUpstreams,
+                                final String backendServiceName) {
         this.selectorData = selectorData;
         this.ruleDataList = ruleDataList;
         this.metaDataList = metaDataList;
         this.discoveryUpstreams = discoveryUpstreams;
+        this.backendServiceName = backendServiceName;
     }
 
     /**
@@ -93,5 +113,14 @@ public class IngressConfiguration {
      */
     public List<DiscoveryUpstreamData> getDiscoveryUpstreams() {
         return discoveryUpstreams;
+    }
+
+    /**
+     * Get the backend Kubernetes Service name associated with this selector configuration, or {@code null}.
+     *
+     * @return backend Service name, or {@code null}
+     */
+    public String getBackendServiceName() {
+        return backendServiceName;
     }
 }

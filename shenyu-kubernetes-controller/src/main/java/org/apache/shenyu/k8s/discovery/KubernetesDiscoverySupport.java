@@ -39,6 +39,15 @@ public final class KubernetesDiscoverySupport {
 
     private static final int PROBE_LIMIT = 1;
 
+    private static final int DEFAULT_PROBE_MAX_ATTEMPTS = 4;
+
+    private static final long DEFAULT_PROBE_INITIAL_BACKOFF_MILLIS = 250L;
+
+    private static final long MAX_PROBE_BACKOFF_MILLIS = 2000L;
+
+    private static final ProbeRetryPolicy DEFAULT_RETRY_POLICY = new ProbeRetryPolicy(
+            DEFAULT_PROBE_MAX_ATTEMPTS, DEFAULT_PROBE_INITIAL_BACKOFF_MILLIS, Thread::sleep);
+
     private KubernetesDiscoverySupport() {
     }
 
@@ -50,8 +59,7 @@ public final class KubernetesDiscoverySupport {
      * @param configuredMode configured mode (null treated as {@link KubernetesDiscoveryMode#AUTO})
      * @return effective concrete mode (never {@link KubernetesDiscoveryMode#AUTO})
      * @throws IllegalStateException when {@link KubernetesDiscoveryMode#ENDPOINTSLICE} is explicitly
-     *                               requested and the probe fails, or when {@link KubernetesDiscoveryMode#AUTO}
-     *                               encounters a transient non-403/404 API failure
+     *                               requested and the probe fails
      */
     public static KubernetesDiscoveryMode resolveMode(final ApiClient apiClient,
                                                       final KubernetesDiscoveryMode configuredMode) {
@@ -67,33 +75,109 @@ public final class KubernetesDiscoverySupport {
      */
     public static KubernetesDiscoveryMode resolveMode(final KubernetesDiscoveryMode configuredMode,
                                                       final EndpointSliceProbe probe) {
+        return resolveMode(configuredMode, probe, DEFAULT_RETRY_POLICY);
+    }
+
+    /**
+     * Resolve the effective discovery mode using a supplied probe and retry policy.
+     *
+     * @param configuredMode configured mode (null treated as {@link KubernetesDiscoveryMode#AUTO})
+     * @param probe probe invoking a lightweight EndpointSlice list call
+     * @param retryPolicy retry policy applied to transient non-403/404 probe failures
+     * @return effective concrete mode (never {@link KubernetesDiscoveryMode#AUTO})
+     * @throws IllegalStateException when {@link KubernetesDiscoveryMode#ENDPOINTSLICE} is explicitly
+     *                               requested and the probe fails
+     */
+    public static KubernetesDiscoveryMode resolveMode(final KubernetesDiscoveryMode configuredMode,
+                                                      final EndpointSliceProbe probe,
+                                                      final ProbeRetryPolicy retryPolicy) {
+        Objects.requireNonNull(probe, "probe must not be null");
+        Objects.requireNonNull(retryPolicy, "retryPolicy must not be null");
         KubernetesDiscoveryMode effective = Objects.isNull(configuredMode) ? KubernetesDiscoveryMode.AUTO : configuredMode;
         if (effective == KubernetesDiscoveryMode.ENDPOINTS) {
             LOG.info("Kubernetes backend discovery mode explicitly set to ENDPOINTS (legacy core/v1)");
             return KubernetesDiscoveryMode.ENDPOINTS;
         }
-        try {
-            probe.probe();
-            LOG.info("Kubernetes backend discovery using discovery.k8s.io/v1 EndpointSlices (configured: {})", effective);
-            return KubernetesDiscoveryMode.ENDPOINTSLICE;
-        } catch (ApiException e) {
-            if (effective == KubernetesDiscoveryMode.ENDPOINTSLICE) {
-                throw new IllegalStateException(
-                        "Kubernetes EndpointSlice discovery is explicitly configured (shenyu.k8s.discovery.mode=ENDPOINTSLICE), "
-                                + "but discovery.k8s.io/v1 endpointslices probe failed (HTTP " + e.getCode()
-                                + "). Verify Kubernetes >= 1.21 and RBAC get/list/watch on discovery.k8s.io/endpointslices.", e);
+        return executeProbeWithRetry(effective, probe, retryPolicy);
+    }
+
+    private static KubernetesDiscoveryMode executeProbeWithRetry(final KubernetesDiscoveryMode effective,
+                                                                 final EndpointSliceProbe probe,
+                                                                 final ProbeRetryPolicy retryPolicy) {
+        ApiException lastException = null;
+        int attemptsMade = 0;
+        long backoffMillis = retryPolicy.initialBackoffMillis();
+        for (int attempt = 1; attempt <= retryPolicy.maxAttempts(); attempt++) {
+            attemptsMade = attempt;
+            try {
+                probe.probe();
+                LOG.info("Kubernetes backend discovery using discovery.k8s.io/v1 EndpointSlices (configured: {})", effective);
+                return KubernetesDiscoveryMode.ENDPOINTSLICE;
+            } catch (ApiException e) {
+                if (isFallbackStatus(e.getCode())) {
+                    return handleNonRetryableFailure(effective, e);
+                }
+                lastException = e;
+                if (attempt < retryPolicy.maxAttempts() && !sleepBeforeRetry(retryPolicy, backoffMillis, attempt, e)) {
+                    break;
+                }
+                backoffMillis = Math.min(MAX_PROBE_BACKOFF_MILLIS, backoffMillis * 2);
             }
-            if (isFallbackStatus(e.getCode())) {
-                LOG.warn("Kubernetes discovery.k8s.io/v1 endpointslices probe failed (HTTP {}: {}); "
-                                + "falling back to legacy core/v1 Endpoints. Grant RBAC get/list/watch on "
-                                + "discovery.k8s.io/endpointslices to enable EndpointSlice discovery.",
-                        e.getCode(), e.getMessage());
-                return KubernetesDiscoveryMode.ENDPOINTS;
-            }
-            throw new IllegalStateException(
-                    "Kubernetes discovery.k8s.io/v1 endpointslices probe failed with transient error (HTTP "
-                            + e.getCode() + "); refusing to fall back to legacy core/v1 Endpoints.", e);
         }
+        return handleExhaustedTransientFailures(effective, attemptsMade, lastException);
+    }
+
+    private static KubernetesDiscoveryMode handleNonRetryableFailure(final KubernetesDiscoveryMode effective,
+                                                                     final ApiException exception) {
+        if (effective == KubernetesDiscoveryMode.ENDPOINTSLICE) {
+            throw new IllegalStateException(
+                    "Kubernetes EndpointSlice discovery is explicitly configured (shenyu.k8s.discovery.mode=ENDPOINTSLICE), "
+                            + "but discovery.k8s.io/v1 endpointslices probe failed (HTTP " + exception.getCode()
+                            + "). Verify Kubernetes >= 1.21 and RBAC get/list/watch on discovery.k8s.io/endpointslices.",
+                    exception);
+        }
+        LOG.warn("Kubernetes discovery.k8s.io/v1 endpointslices probe failed (HTTP {}: {}); "
+                        + "falling back to legacy core/v1 Endpoints. Grant RBAC get/list/watch on "
+                        + "discovery.k8s.io/endpointslices to enable EndpointSlice discovery.",
+                exception.getCode(), exception.getMessage());
+        return KubernetesDiscoveryMode.ENDPOINTS;
+    }
+
+    private static boolean sleepBeforeRetry(final ProbeRetryPolicy retryPolicy,
+                                            final long backoffMillis,
+                                            final int attempt,
+                                            final ApiException exception) {
+        LOG.warn("Kubernetes discovery.k8s.io/v1 endpointslices probe attempt {}/{} failed transiently (HTTP {}: {}); "
+                        + "retrying in {} ms",
+                attempt, retryPolicy.maxAttempts(), exception.getCode(), exception.getMessage(), backoffMillis);
+        if (backoffMillis <= 0L) {
+            return true;
+        }
+        try {
+            retryPolicy.sleeper().sleep(backoffMillis);
+            return true;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    private static KubernetesDiscoveryMode handleExhaustedTransientFailures(final KubernetesDiscoveryMode effective,
+                                                                          final int maxAttempts,
+                                                                          final ApiException lastException) {
+        int statusCode = Objects.nonNull(lastException) ? lastException.getCode() : 0;
+        String message = Objects.nonNull(lastException) ? lastException.getMessage() : "unknown error";
+        if (effective == KubernetesDiscoveryMode.ENDPOINTSLICE) {
+            throw new IllegalStateException(
+                    "Kubernetes EndpointSlice discovery is explicitly configured (shenyu.k8s.discovery.mode=ENDPOINTSLICE), "
+                            + "but discovery.k8s.io/v1 endpointslices probe failed after " + maxAttempts
+                            + " attempt(s) (HTTP " + statusCode + ").", lastException);
+        }
+        LOG.warn("Kubernetes discovery.k8s.io/v1 endpointslices probe failed after {} attempt(s) with transient error "
+                        + "(HTTP {}: {}); falling back to legacy core/v1 Endpoints so startup is not blocked. "
+                        + "Set shenyu.k8s.discovery.mode=ENDPOINTSLICE to fail fast.",
+                maxAttempts, statusCode, message);
+        return KubernetesDiscoveryMode.ENDPOINTS;
     }
 
     private static boolean isFallbackStatus(final int statusCode) {
@@ -118,5 +202,43 @@ public final class KubernetesDiscoverySupport {
          * @throws ApiException when EndpointSlice listing is unavailable or unauthorized
          */
         void probe() throws ApiException;
+    }
+
+    /**
+     * Sleep callback used between transient probe retries.
+     */
+    @FunctionalInterface
+    public interface BackoffSleeper {
+
+        /**
+         * Pause for the given backoff interval.
+         *
+         * @param millis milliseconds to sleep
+         * @throws InterruptedException if interrupted while waiting
+         */
+        void sleep(long millis) throws InterruptedException;
+    }
+
+    /**
+     * Retry policy for transient startup probe failures.
+     *
+     * @param maxAttempts total probe attempts (>= 1)
+     * @param initialBackoffMillis initial delay in milliseconds before retry (>= 0)
+     * @param sleeper sleep callback between attempts
+     */
+    public record ProbeRetryPolicy(int maxAttempts, long initialBackoffMillis, BackoffSleeper sleeper) {
+
+        /**
+         * Validate retry policy bounds.
+         */
+        public ProbeRetryPolicy {
+            if (maxAttempts < 1) {
+                throw new IllegalArgumentException("maxAttempts must be >= 1");
+            }
+            if (initialBackoffMillis < 0) {
+                throw new IllegalArgumentException("initialBackoffMillis must be >= 0");
+            }
+            Objects.requireNonNull(sleeper, "sleeper must not be null");
+        }
     }
 }

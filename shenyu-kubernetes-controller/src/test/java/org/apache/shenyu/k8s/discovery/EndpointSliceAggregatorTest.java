@@ -18,10 +18,17 @@
 package org.apache.shenyu.k8s.discovery;
 
 import io.kubernetes.client.custom.IntOrString;
+import io.kubernetes.client.informer.cache.Cache;
+import io.kubernetes.client.informer.cache.Lister;
+import io.kubernetes.client.openapi.models.CoreV1EndpointPort;
 import io.kubernetes.client.openapi.models.DiscoveryV1EndpointPort;
 import io.kubernetes.client.openapi.models.V1Endpoint;
+import io.kubernetes.client.openapi.models.V1EndpointAddress;
 import io.kubernetes.client.openapi.models.V1EndpointConditions;
 import io.kubernetes.client.openapi.models.V1EndpointSlice;
+import io.kubernetes.client.openapi.models.V1EndpointSubsetBuilder;
+import io.kubernetes.client.openapi.models.V1Endpoints;
+import io.kubernetes.client.openapi.models.V1EndpointsBuilder;
 import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1ObjectReference;
 import io.kubernetes.client.openapi.models.V1OwnerReference;
@@ -29,6 +36,7 @@ import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.openapi.models.V1ServiceBackendPort;
 import io.kubernetes.client.openapi.models.V1ServicePort;
 import io.kubernetes.client.openapi.models.V1ServiceSpec;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.k8s.common.IngressBackendPort;
 import org.junit.jupiter.api.Test;
 
@@ -40,6 +48,7 @@ import java.util.Objects;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -262,6 +271,74 @@ public final class EndpointSliceAggregatorTest {
         ServiceEndpointSnapshot emptySnap = EndpointSliceAggregator.aggregate(NS, SVC, List.of(), recreatedService, true);
         assertTrue(emptySnap.endpoints().isEmpty());
         assertTrue(emptySnap.isSynced());
+    }
+
+    @Test
+    public void testTargetUidSanitizationRejectsInvalidAndOversizedInstanceIds() {
+        assertNull(ResolvedEndpoint.sanitizeTargetUid(null));
+        assertNull(ResolvedEndpoint.sanitizeTargetUid("   "));
+        assertNull(ResolvedEndpoint.sanitizeTargetUid("ns:pod:1"));
+        assertNull(ResolvedEndpoint.sanitizeTargetUid("pod/with/slash"));
+        assertNull(ResolvedEndpoint.sanitizeTargetUid("pod with space"));
+        assertNull(ResolvedEndpoint.sanitizeTargetUid("u".repeat(ResolvedEndpoint.MAX_TARGET_UID_LENGTH + 1)));
+        assertEquals("pod-uid_1.a", ResolvedEndpoint.sanitizeTargetUid("  pod-uid_1.a  "));
+
+        DiscoveryV1EndpointPort httpPort = port("http", 8080, "TCP");
+        V1EndpointSlice slice = slice("uid-slice", "IPv4", List.of(httpPort), List.of(
+                endpoint("10.0.0.1", "valid-uid-1", null),
+                endpoint("10.0.0.2", "bad:colon:uid", null),
+                endpoint("10.0.0.3", "x".repeat(ResolvedEndpoint.MAX_TARGET_UID_LENGTH + 1), null)));
+        ServiceEndpointSnapshot sliceSnap = EndpointSliceAggregator.aggregate(NS, SVC, List.of(slice), null, true);
+        assertEquals("valid-uid-1", sliceSnap.endpoints().get(0).targetUid());
+        assertNull(sliceSnap.endpoints().get(1).targetUid());
+        assertNull(sliceSnap.endpoints().get(2).targetUid());
+        assertFalse(DiscoveryUpstreamConverter.hasLifecycleMetadata(
+                List.of(sliceSnap.endpoints().get(1), sliceSnap.endpoints().get(2))));
+        DiscoveryUpstreamData badConverted = DiscoveryUpstreamConverter.toDiscoveryUpstream(
+                new ResolvedEndpoint("10.0.0.4", EndpointAddressFamily.IPV4, 8080, "http", "TCP",
+                        true, true, false, true, "bad:uid"), "http://", 100);
+        assertFalse(badConverted.getProps().contains("instanceId"));
+
+        Cache<V1Endpoints> legacyCache = new Cache<>();
+        legacyCache.add(new V1EndpointsBuilder()
+                .withNewMetadata().withNamespace(NS).withName(SVC).endMetadata()
+                .withSubsets(new V1EndpointSubsetBuilder()
+                        .withAddresses(new V1EndpointAddress().ip("10.0.0.5")
+                                .targetRef(new V1ObjectReference().uid("bad:legacy:uid")))
+                        .withPorts(new CoreV1EndpointPort().port(8080).protocol("TCP"))
+                        .build())
+                .build());
+        ServiceEndpointSnapshot legacySnap = new LegacyEndpointsDiscovery(new Lister<>(legacyCache))
+                .resolve(NS, SVC, null);
+        assertNull(legacySnap.endpoints().get(0).targetUid());
+    }
+
+    @Test
+    public void testIngressPortMismatchFallsBackWhileGatewayApiStaysStrict() {
+        V1Service service = new V1Service()
+                .metadata(new V1ObjectMeta().namespace(NS).name(SVC))
+                .spec(new V1ServiceSpec().ports(List.of(
+                        new V1ServicePort().name("http").port(80).targetPort(new IntOrString(8080)).protocol("TCP"))));
+        V1EndpointSlice slice = slice("port-fallback", "IPv4",
+                List.of(port("http", 8080, "TCP")),
+                List.of(endpoint("10.0.0.1", "uid-1", null)));
+        ServiceEndpointSnapshot snapshot = EndpointSliceAggregator.aggregate(NS, SVC, List.of(slice), service, true);
+
+        // Ingress specifies container port 8080 directly when Service maps 80 -> 8080: resolves to 8080.
+        List<ResolvedEndpoint> containerPortMatched = snapshot.selectForIngressPort(
+                service, IngressBackendPort.from(new V1ServiceBackendPort().number(8080)), "TCP");
+        assertEquals(List.of("10.0.0.1:8080"),
+                containerPortMatched.stream().map(ResolvedEndpoint::authority).toList());
+
+        // Ingress specifies completely unmatched port: falls back to first TCP endpoint port (legacy semantics).
+        List<ResolvedEndpoint> unmatchedFallback = snapshot.selectForIngressPort(
+                service, IngressBackendPort.from(new V1ServiceBackendPort().number(9999)), "TCP");
+        assertEquals(List.of("10.0.0.1:8080"),
+                unmatchedFallback.stream().map(ResolvedEndpoint::authority).toList());
+
+        // Gateway API selectForPort remains strict against Service.spec.ports.
+        assertTrue(snapshot.selectForPort(
+                service, IngressBackendPort.from(new V1ServiceBackendPort().number(8080)), "TCP").isEmpty());
     }
 
     private static V1EndpointSlice slice(final String name,

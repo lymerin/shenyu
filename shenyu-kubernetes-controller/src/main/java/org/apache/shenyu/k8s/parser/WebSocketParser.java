@@ -118,11 +118,13 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
 
             String namespace = Objects.requireNonNull(ingress.getMetadata()).getNamespace();
             List<WebSocketUpstream> webSocketUpstreamList = parseDefaultWebSocketService(webSocketBackend, namespace);
+            String defaultServiceName = extractServiceName(webSocketBackend);
+            DefaultBackend defaultBackend = new DefaultBackend(defaultServiceName, webSocketUpstreamList);
 
             if (Objects.isNull(rules) || CollectionUtils.isEmpty(rules)) {
                 // if rules is null, defaultBackend become global default
                 if (Objects.nonNull(webSocketBackend) && Objects.nonNull(webSocketBackend.getService())) {
-                    IngressConfiguration defaultRouteConfig = getDefaultRouteConfig(webSocketUpstreamList, ingress.getMetadata().getAnnotations());
+                    IngressConfiguration defaultRouteConfig = getDefaultRouteConfig(defaultBackend, ingress.getMetadata().getAnnotations());
                     res.setGlobalDefaultBackend(Pair.of(Pair.of(namespace + "/" + ingress.getMetadata().getName(), webSocketBackend.getService().getName()),
                             defaultRouteConfig));
                 }
@@ -130,7 +132,7 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
                 // if rules is not null, defaultBackend is default in this ingress
                 List<IngressConfiguration> routeList = new ArrayList<>(rules.size());
                 for (V1IngressRule ingressRule : rules) {
-                    List<IngressConfiguration> routes = parseIngressRule(ingressRule, webSocketUpstreamList,
+                    List<IngressConfiguration> routes = parseIngressRule(ingressRule, defaultBackend,
                             Objects.requireNonNull(ingress.getMetadata()).getNamespace(), ingress.getMetadata().getAnnotations());
                     routeList.addAll(routes);
                 }
@@ -213,16 +215,12 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
             return Collections.emptyList();
         }
         ServiceEndpointSnapshot snapshot = endpointDiscovery.resolve(namespace, serviceBackend.getName(), service);
-        List<ResolvedEndpoint> routable = snapshot.selectRoutableForPort(service, backendPort,
+        return snapshot.selectRoutableForIngressPort(service, backendPort,
                 ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        if (routable.isEmpty() && Objects.isNull(service)) {
-            routable = snapshot.selectRoutableForPort(null, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
-        }
-        return routable;
     }
 
     private List<IngressConfiguration> parseIngressRule(final V1IngressRule ingressRule,
-                                                        final List<WebSocketUpstream> webSocketUpstream,
+                                                        final DefaultBackend webSocketUpstream,
                                                         final String namespace,
                                                         final Map<String, String> annotations) {
         List<IngressConfiguration> res = new ArrayList<>();
@@ -238,69 +236,86 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
             List<V1HTTPIngressPath> paths = ingressRule.getHttp().getPaths();
             if (Objects.nonNull(paths)) {
                 for (V1HTTPIngressPath path : paths) {
-                    String pathPath = path.getPath();
-                    if (Objects.isNull(pathPath)) {
-                        continue;
+                    IngressConfiguration config = parseIngressPath(path, hostCondition, webSocketUpstream,
+                            namespace, annotations);
+                    if (Objects.nonNull(config)) {
+                        res.add(config);
                     }
-
-                    OperatorEnum operator;
-                    if ("ImplementationSpecific".equals(path.getPathType())) {
-                        operator = OperatorEnum.MATCH;
-                    } else if ("Prefix".equals(path.getPathType())) {
-                        operator = OperatorEnum.STARTS_WITH;
-                    } else if ("Exact".equals(path.getPathType())) {
-                        operator = OperatorEnum.EQ;
-                    } else {
-                        LOG.info("Invalid path type, set it with match operator");
-                        operator = OperatorEnum.MATCH;
-                    }
-
-                    ConditionData pathCondition = new ConditionData();
-                    pathCondition.setOperator(operator.getAlias());
-                    pathCondition.setParamType(ParamTypeEnum.URI.getName());
-                    pathCondition.setParamValue(pathPath);
-                    List<ConditionData> conditionList = new ArrayList<>(2);
-                    if (Objects.nonNull(hostCondition)) {
-                        conditionList.add(hostCondition);
-                    }
-                    conditionList.add(pathCondition);
-
-                    SelectorData selectorData = SelectorData.builder()
-                            .pluginId(String.valueOf(PluginEnum.WEB_SOCKET.getCode()))
-                            .pluginName(PluginEnum.WEB_SOCKET.getName())
-                            .name(pathPath)
-                            .matchMode(MatchModeEnum.AND.getCode())
-                            .type(SelectorTypeEnum.CUSTOM_FLOW.getCode())
-                            .enabled(true)
-                            .logged(false)
-                            .continued(true)
-                            .conditionList(conditionList).build();
-                    List<WebSocketUpstream> upstreamList = parseUpstream(path.getBackend(), namespace);
-                    if (upstreamList.isEmpty()) {
-                        upstreamList = webSocketUpstream;
-                    }
-                    selectorData.setHandle(GsonUtils.getInstance().toJson(upstreamList));
-
-                    WebSocketRuleHandle webSocketRuleHandle = new WebSocketRuleHandle();
-                    if (Objects.nonNull(annotations)) {
-                        webSocketRuleHandle.setLoadBalance(annotations.getOrDefault(IngressConstants.LOADBALANCER_ANNOTATION_KEY, LoadBalanceEnum.RANDOM.getName()));
-                        webSocketRuleHandle.setRetry(Integer.parseInt(annotations.getOrDefault(IngressConstants.RETRY_ANNOTATION_KEY, "0")));
-                        webSocketRuleHandle.setTimeout(Long.parseLong(annotations.getOrDefault(IngressConstants.TIMEOUT_ANNOTATION_KEY, "3000")));
-                    }
-                    RuleData ruleData = RuleData.builder()
-                            .name(pathPath)
-                            .pluginName(PluginEnum.WEB_SOCKET.getName())
-                            .matchMode(MatchModeEnum.AND.getCode())
-                            .conditionDataList(conditionList)
-                            .handle(GsonUtils.getInstance().toJson(webSocketRuleHandle))
-                            .logged(false)
-                            .enabled(true).build();
-
-                    res.add(new IngressConfiguration(selectorData, Arrays.asList(ruleData), null));
                 }
             }
         }
         return res;
+    }
+
+    private IngressConfiguration parseIngressPath(final V1HTTPIngressPath path,
+                                                  final ConditionData hostCondition,
+                                                  final DefaultBackend webSocketUpstream,
+                                                  final String namespace,
+                                                  final Map<String, String> annotations) {
+        String pathPath = path.getPath();
+        if (Objects.isNull(pathPath)) {
+            return null;
+        }
+        OperatorEnum operator = resolvePathOperator(path.getPathType());
+        ConditionData pathCondition = new ConditionData();
+        pathCondition.setOperator(operator.getAlias());
+        pathCondition.setParamType(ParamTypeEnum.URI.getName());
+        pathCondition.setParamValue(pathPath);
+        List<ConditionData> conditionList = new ArrayList<>(2);
+        if (Objects.nonNull(hostCondition)) {
+            conditionList.add(hostCondition);
+        }
+        conditionList.add(pathCondition);
+
+        SelectorData selectorData = SelectorData.builder()
+                .pluginId(String.valueOf(PluginEnum.WEB_SOCKET.getCode()))
+                .pluginName(PluginEnum.WEB_SOCKET.getName())
+                .name(pathPath)
+                .matchMode(MatchModeEnum.AND.getCode())
+                .type(SelectorTypeEnum.CUSTOM_FLOW.getCode())
+                .enabled(true)
+                .logged(false)
+                .continued(true)
+                .conditionList(conditionList).build();
+        List<WebSocketUpstream> upstreamList = parseUpstream(path.getBackend(), namespace);
+        String backendServiceName = extractServiceName(path.getBackend());
+        if (upstreamList.isEmpty() && !webSocketUpstream.upstreams().isEmpty()) {
+            upstreamList = webSocketUpstream.upstreams();
+            backendServiceName = webSocketUpstream.serviceName();
+        }
+        selectorData.setHandle(GsonUtils.getInstance().toJson(upstreamList));
+
+        WebSocketRuleHandle webSocketRuleHandle = new WebSocketRuleHandle();
+        if (Objects.nonNull(annotations)) {
+            webSocketRuleHandle.setLoadBalance(annotations.getOrDefault(IngressConstants.LOADBALANCER_ANNOTATION_KEY, LoadBalanceEnum.RANDOM.getName()));
+            webSocketRuleHandle.setRetry(Integer.parseInt(annotations.getOrDefault(IngressConstants.RETRY_ANNOTATION_KEY, "0")));
+            webSocketRuleHandle.setTimeout(Long.parseLong(annotations.getOrDefault(IngressConstants.TIMEOUT_ANNOTATION_KEY, "3000")));
+        }
+        RuleData ruleData = RuleData.builder()
+                .name(pathPath)
+                .pluginName(PluginEnum.WEB_SOCKET.getName())
+                .matchMode(MatchModeEnum.AND.getCode())
+                .conditionDataList(conditionList)
+                .handle(GsonUtils.getInstance().toJson(webSocketRuleHandle))
+                .logged(false)
+                .enabled(true).build();
+
+        return new IngressConfiguration(selectorData, Arrays.asList(ruleData), null,
+                null, backendServiceName);
+    }
+
+    private OperatorEnum resolvePathOperator(final String pathType) {
+        if ("ImplementationSpecific".equals(pathType)) {
+            return OperatorEnum.MATCH;
+        }
+        if ("Prefix".equals(pathType)) {
+            return OperatorEnum.STARTS_WITH;
+        }
+        if ("Exact".equals(pathType)) {
+            return OperatorEnum.EQ;
+        }
+        LOG.info("Invalid path type, set it with match operator");
+        return OperatorEnum.MATCH;
     }
 
     private List<WebSocketUpstream> parseUpstream(final V1IngressBackend backend, final String namespace) {
@@ -327,7 +342,12 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
         return Objects.nonNull(nsLister) ? nsLister.get(serviceName) : null;
     }
 
-    private IngressConfiguration getDefaultRouteConfig(final List<WebSocketUpstream> divideUpstream, final Map<String, String> annotations) {
+    private String extractServiceName(final V1IngressBackend backend) {
+        return Objects.nonNull(backend) && Objects.nonNull(backend.getService())
+                ? backend.getService().getName() : null;
+    }
+
+    private IngressConfiguration getDefaultRouteConfig(final DefaultBackend divideUpstream, final Map<String, String> annotations) {
         final ConditionData conditionData = new ConditionData();
         conditionData.setParamName("default");
         conditionData.setParamType(ParamTypeEnum.URI.getName());
@@ -338,7 +358,7 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
                 .name("default-selector")
                 .sort(Integer.MAX_VALUE)
                 .conditionList(Collections.singletonList(conditionData))
-                .handle(GsonUtils.getInstance().toJson(divideUpstream))
+                .handle(GsonUtils.getInstance().toJson(divideUpstream.upstreams()))
                 .enabled(true)
                 .id(IngressConstants.ID)
                 .pluginName(PluginEnum.WEB_SOCKET.getName())
@@ -365,6 +385,10 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
                 .enabled(true)
                 .sort(Integer.MAX_VALUE).build();
 
-        return new IngressConfiguration(selectorData, Arrays.asList(ruleData), null);
+        return new IngressConfiguration(selectorData, Arrays.asList(ruleData), null,
+                null, divideUpstream.serviceName());
+    }
+
+    private record DefaultBackend(String serviceName, List<WebSocketUpstream> upstreams) {
     }
 }
