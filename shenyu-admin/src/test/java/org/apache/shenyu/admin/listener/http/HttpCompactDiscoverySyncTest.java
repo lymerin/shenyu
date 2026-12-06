@@ -59,12 +59,15 @@ import java.util.Objects;
 import java.util.TimeZone;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -291,6 +294,116 @@ public final class HttpCompactDiscoverySyncTest {
         assertEquals("sel-mut", compact.selectorId());
         assertEquals(Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 15, 0, 0)),
                 compact.upstreamDataList().get(0).dateCreated());
+    }
+
+    @Test
+    public void testParkedCompactClientRetainsFuturesAndLivenessDuringLegacyWakeup() throws Exception {
+        DiscoverySyncData initial = discovery(NS_A, "sel-liveness", "10.0.0.1:8080",
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 16, 0, 0)),
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 16, 1, 0)));
+        when(discoveryUpstreamService.listAllByNamespaceId(NS_A)).thenReturn(Collections.singletonList(initial));
+        seedOtherGroups(enabledListener, NS_A);
+        enabledListener.onDiscoveryUpstreamChanged(Collections.singletonList(initial), DataEventTypeEnum.UPDATE);
+
+        ConfigData<?> legacy = enabledListener.fetchDiscoveryConfig(NS_A, false);
+        ConfigData<?> compact = enabledListener.fetchDiscoveryConfig(NS_A, true);
+
+        MockHttpServletResponse legacyResp = new MockHttpServletResponse();
+        MockHttpServletRequest legacyReq = buildLongPollRequest(enabledListener, NS_A, legacy, null, legacyResp);
+        MockHttpServletResponse compactResp = new MockHttpServletResponse();
+        MockHttpServletRequest compactReq = buildLongPollRequest(
+                enabledListener, NS_A, compact, Constants.COMPACT_DISCOVERY_PAYLOAD_V1, compactResp);
+        compactReq.addHeader("X-Real-PORT", "9195");
+
+        enabledListener.doLongPolling(legacyReq, legacyResp);
+        enabledListener.doLongPolling(compactReq, compactResp);
+        awaitQueuedClients(enabledListener, NS_A, 2);
+
+        Object compactClient = findParkedCompactClient(enabledListener, NS_A);
+        assertNotNull(compactClient);
+        ScheduledFuture<?> timeoutFuture = (ScheduledFuture<?>) ReflectionTestUtils.getField(compactClient, "asyncTimeoutFuture");
+        ScheduledFuture<?> heartbeatFuture = (ScheduledFuture<?>) ReflectionTestUtils.getField(compactClient, "heartbeatFuture");
+        assertNotNull(timeoutFuture);
+        assertNotNull(heartbeatFuture);
+
+        DiscoverySyncData metadataOnly = discovery(NS_A, "sel-liveness", "10.0.0.1:8080",
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 16, 0, 0)),
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 16, 5, 0)));
+        when(discoveryUpstreamService.listAllByNamespaceId(NS_A)).thenReturn(Collections.singletonList(metadataOnly));
+        enabledListener.onDiscoveryUpstreamChanged(Collections.singletonList(metadataOnly), DataEventTypeEnum.UPDATE);
+
+        awaitNonEmptyResponse(legacyResp);
+        assertTrue(enabledListener.getClientsMap().get(NS_A).contains(compactClient));
+        assertFalse(timeoutFuture.isCancelled());
+        assertFalse(heartbeatFuture.isCancelled());
+
+        ReflectionTestUtils.invokeMethod(compactClient, "refreshLiveness");
+        assertTrue(enabledListener.getClientsMap().get(NS_A).contains(compactClient));
+        assertFalse(timeoutFuture.isCancelled());
+        assertFalse(heartbeatFuture.isCancelled());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testLazyCompactCacheAndNullJsonForTypedSnapshot() {
+        DiscoverySyncData source = discovery(NS_A, "sel-lazy", "10.0.0.7:8080",
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 17, 0, 0)),
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 17, 1, 0)));
+        when(discoveryUpstreamService.listAllByNamespaceId(NS_A)).thenReturn(Collections.singletonList(source));
+
+        enabledListener.onDiscoveryUpstreamChanged(Collections.singletonList(source), DataEventTypeEnum.UPDATE);
+        Map<String, ConfigDataCache> cache = (Map<String, ConfigDataCache>) ReflectionTestUtils.getField(
+                AbstractDataChangedListener.class, "CACHE");
+        String compactKey = HttpLongPollingDataChangedListener.buildCompactDiscoveryCacheKey(NS_A);
+        assertFalse(cache.containsKey(compactKey));
+
+        ConfigData<?> compact = enabledListener.fetchDiscoveryConfig(NS_A, true);
+        assertEquals(1, compact.getData().size());
+        ConfigDataCache compactCache = cache.get(compactKey);
+        assertNotNull(compactCache);
+        assertNotNull(compactCache.getData());
+        assertNull(compactCache.getJson());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testOverlappingRebuildsKeepMonotonicLastModifyTime() {
+        DiscoverySyncData initial = discovery(NS_A, "sel-mono", "10.0.0.1:8080",
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 18, 0, 0)),
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 18, 1, 0)));
+        when(discoveryUpstreamService.listAllByNamespaceId(NS_A)).thenReturn(Collections.singletonList(initial));
+        enabledListener.onDiscoveryUpstreamChanged(Collections.singletonList(initial), DataEventTypeEnum.UPDATE);
+        final ConfigData<?> firstCompact = enabledListener.fetchDiscoveryConfig(NS_A, true);
+
+        Map<String, ConfigDataCache> cache = (Map<String, ConfigDataCache>) ReflectionTestUtils.getField(
+                AbstractDataChangedListener.class, "CACHE");
+        String legacyKey = HttpLongPollingDataChangedListener.buildCacheKey(NS_A, ConfigGroupEnum.DISCOVER_UPSTREAM.name());
+        String compactKey = HttpLongPollingDataChangedListener.buildCompactDiscoveryCacheKey(NS_A);
+        long seededTime = System.currentTimeMillis() + 5000L;
+        cache.put(legacyKey, new ConfigDataCache(legacyKey, "[]", "seed-legacy", seededTime, NS_A));
+        cache.put(compactKey, ConfigDataCache.create(compactKey, NS_A, "seed-compact", seededTime, Collections.emptyList()));
+
+        DiscoverySyncData updated = discovery(NS_A, "sel-mono", "10.0.0.2:8080",
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 18, 0, 0)),
+                Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 18, 2, 0)));
+        when(discoveryUpstreamService.listAllByNamespaceId(NS_A)).thenReturn(Collections.singletonList(updated));
+        enabledListener.onDiscoveryUpstreamChanged(Collections.singletonList(updated), DataEventTypeEnum.UPDATE);
+
+        ConfigDataCache legacyAfter = cache.get(legacyKey);
+        ConfigDataCache compactAfter = cache.get(compactKey);
+        assertNotEquals("seed-legacy", legacyAfter.getMd5());
+        assertNotEquals(firstCompact.getMd5(), compactAfter.getMd5());
+        assertTrue(legacyAfter.getLastModifyTime() >= seededTime);
+        assertTrue(compactAfter.getLastModifyTime() >= seededTime);
+    }
+
+    private Object findParkedCompactClient(final HttpLongPollingDataChangedListener listener, final String namespaceId) {
+        for (Object client : listener.getClientsMap().get(namespaceId)) {
+            if (Boolean.TRUE.equals(ReflectionTestUtils.getField(client, "compactDiscovery"))) {
+                return client;
+            }
+        }
+        return null;
     }
 
     private MockHttpServletRequest buildLongPollRequest(final HttpLongPollingDataChangedListener listener,

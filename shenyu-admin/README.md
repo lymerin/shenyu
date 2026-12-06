@@ -30,12 +30,15 @@ Admin sends compact WebSocket/HTTP messages only when its own option is enabled 
 authenticated request or connection advertises exactly `compact-v1`. Missing or unknown
 capabilities receive the legacy full payload, so both representations can coexist in one namespace.
 For HTTP long-polling, Admin caches the compact Discovery representation under a separate MD5/key
-so mixed legacy and compact gateways never trigger cross-representation refresh storms. Both
+so mixed legacy and compact gateways never trigger cross-representation refresh storms. Admin
+echoes `X-Shenyu-Discovery-Payload: compact-v1` on `/configs/fetch` when serving compact payloads,
+and `HttpSyncDataService` isolates polling stamps per Admin node so rolling flag upgrades or
+rollbacks across Admin instances settle without 5-second reload loops. Both
 options default to `false`. A new gateway also accepts full messages from an older Admin.
 Initial WebSocket synchronization uses the requesting connection's capability. Each required variant
 is serialized at most once per namespace/event, and unused variants are not built.
 Disable either side and reconnect/resynchronize to restore full messages. Configure all
-Admin nodes consistently; older Admin versions do not negotiate capabilities.
+Admin nodes consistently for steady-state operation; older Admin versions do not negotiate capabilities.
 
 For registry-backed synchronization (`zookeeper`, `etcd`, `nacos`, `apollo`), gateways share the
 same registry keys without a per-connection handshake, so enabling the channel's

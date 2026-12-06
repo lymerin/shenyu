@@ -73,11 +73,12 @@ public class ConfigController {
      * @param groupKeys   the group keys
      * @param namespaceId namespaceId
      * @param request     HTTP request carrying optional capability headers
+     * @param response    HTTP response carrying optional negotiated representation headers
      * @return the shenyu result
      */
     @GetMapping("/fetch")
     public ShenyuAdminResult fetchConfigs(@NotNull final String[] groupKeys, final String namespaceId,
-                                          final HttpServletRequest request) {
+                                          final HttpServletRequest request, final HttpServletResponse response) {
         if (StringUtils.isEmpty(namespaceId)) {
             throw new ShenyuAdminException("namespaceId is null");
         }
@@ -88,13 +89,21 @@ public class ConfigController {
         machineAccessPolicy.requireSync(namespaceId);
         boolean compactDiscovery = Objects.nonNull(request)
                 && Constants.COMPACT_DISCOVERY_PAYLOAD_V1.equals(request.getHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD));
+        boolean servedCompact = false;
         Map<String, ConfigData<?>> result = Maps.newHashMap();
         for (String groupKey : groupKeys) {
             ConfigGroupEnum group = ConfigGroupEnum.valueOf(groupKey);
-            ConfigData<?> data = group == ConfigGroupEnum.DISCOVER_UPSTREAM && compactDiscovery
+            boolean useCompact = group == ConfigGroupEnum.DISCOVER_UPSTREAM && compactDiscovery;
+            ConfigData<?> data = useCompact
                     ? httpLongPollingDataChangedListener.fetchDiscoveryConfig(namespaceId, true)
                     : httpLongPollingDataChangedListener.fetchConfig(group, namespaceId);
+            if (useCompact && httpLongPollingDataChangedListener.isCompactDiscoveryPayloadEnabled()) {
+                servedCompact = true;
+            }
             result.put(groupKey, data);
+        }
+        if (servedCompact && Objects.nonNull(response)) {
+            response.setHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1);
         }
         return ShenyuAdminResult.success(ShenyuResultMessage.SUCCESS, result);
     }

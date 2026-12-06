@@ -57,6 +57,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.verify;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -130,6 +131,7 @@ public final class ConfigControllerTest {
 
         final ConfigData<DiscoverySyncPayload> compactData = new ConfigData<>(
                 "compact-md5", 100L, Collections.singletonList(DiscoverySyncPayload.from(source)));
+        doReturn(true).when(mockLongPollingListener).isCompactDiscoveryPayloadEnabled();
         doReturn(compactData).when(mockLongPollingListener).fetchDiscoveryConfig(SYS_DEFAULT_NAMESPACE_ID, true);
         doReturn(new NamespaceVO()).when(namespaceService).findByNamespaceId(SYS_DEFAULT_NAMESPACE_ID);
 
@@ -139,12 +141,22 @@ public final class ConfigControllerTest {
                         .header(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1)
                         .accept(MediaType.APPLICATION_JSON))
                 .andExpect(status().isOk())
+                .andExpect(header().string(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1))
                 .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].md5", is("compact-md5")))
                 .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].selectorId", is("sel-1")))
                 .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].discoveryHandlerId").doesNotExist())
                 .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].upstreamDataList[0].id").doesNotExist())
                 .andExpect(jsonPath("$.data['DISCOVER_UPSTREAM'].data[0].upstreamDataList[0].url", is("10.0.0.1:8080")));
         verify(mockLongPollingListener).fetchDiscoveryConfig(SYS_DEFAULT_NAMESPACE_ID, true);
+
+        doReturn(false).when(mockLongPollingListener).isCompactDiscoveryPayloadEnabled();
+        mockMvc.perform(get("/configs/fetch")
+                        .param("groupKeys", new String[]{ConfigGroupEnum.DISCOVER_UPSTREAM.toString()})
+                        .param("namespaceId", SYS_DEFAULT_NAMESPACE_ID)
+                        .header(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1)
+                        .accept(MediaType.APPLICATION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(header().doesNotExist(Constants.X_SHENYU_DISCOVERY_PAYLOAD));
     }
 
     @Test

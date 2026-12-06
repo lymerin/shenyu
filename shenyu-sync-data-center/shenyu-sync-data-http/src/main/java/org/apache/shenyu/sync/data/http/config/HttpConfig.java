@@ -232,16 +232,16 @@ public class HttpConfig {
             return false;
         }
         HttpConfig that = (HttpConfig) o;
-        return Objects.equals(url, that.url)
-                && Objects.equals(delayTime, that.delayTime)
-                && Objects.equals(connectionTimeout, that.connectionTimeout)
+        boolean baseEqual = Objects.equals(url, that.url) && Objects.equals(delayTime, that.delayTime);
+        boolean timeoutsEqual = Objects.equals(connectionTimeout, that.connectionTimeout)
                 && Objects.equals(readTimeout, that.readTimeout)
                 && Objects.equals(writeTimeout, that.writeTimeout);
+        return baseEqual && timeoutsEqual && compactDiscoveryPayload == that.compactDiscoveryPayload;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(url, delayTime, connectionTimeout, readTimeout, writeTimeout);
+        return Objects.hash(url, delayTime, connectionTimeout, readTimeout, writeTimeout, compactDiscoveryPayload);
     }
 
     @Override
@@ -258,6 +258,8 @@ public class HttpConfig {
                 + readTimeout
                 + ", writeTimeout="
                 + writeTimeout
+                + ", compactDiscoveryPayload="
+                + compactDiscoveryPayload
                 + '}';
     }
 }

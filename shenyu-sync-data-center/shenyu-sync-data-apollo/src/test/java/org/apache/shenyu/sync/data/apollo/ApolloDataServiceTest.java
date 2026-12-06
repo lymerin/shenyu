@@ -24,13 +24,19 @@ import com.ctrip.framework.apollo.model.ConfigChange;
 import com.ctrip.framework.apollo.model.ConfigChangeEvent;
 import org.apache.shenyu.common.config.ShenyuConfig;
 import org.apache.shenyu.common.constant.ApolloPathConstants;
+import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.dto.AppAuthData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.dto.ProxySelectorData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
+import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.sync.data.api.AuthDataSubscriber;
 import org.apache.shenyu.sync.data.api.DiscoveryUpstreamDataSubscriber;
+import org.apache.shenyu.sync.data.api.DiscoveryUpstreamKey;
 import org.apache.shenyu.sync.data.api.MetaDataSubscriber;
 import org.apache.shenyu.sync.data.api.PluginDataSubscriber;
 import org.apache.shenyu.sync.data.api.ProxySelectorDataSubscriber;
@@ -43,12 +49,16 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -363,6 +373,54 @@ class ApolloDataServiceTest {
 
         capturedListener.onChange(event);
         verify(discoveryUpstreamDataSubscriber, times(1)).onSubscribe(any());
+    }
+
+    @Test
+    void testCompactDiscoveryPayloadConsumeEmptyClearAndDelete() {
+        createApolloDataService();
+        Timestamp created = Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 15, 0, 0));
+        DiscoveryUpstreamData upstream = new DiscoveryUpstreamData();
+        upstream.setId("row-apollo");
+        upstream.setDateCreated(created);
+        upstream.setDateUpdated(Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 15, 5, 0)));
+        upstream.setDiscoveryHandlerId("handler-apollo");
+        upstream.setProtocol("http://");
+        upstream.setUrl("10.0.0.30:8080");
+        upstream.setStatus(0);
+        upstream.setWeight(60);
+        upstream.setProps("{\"warmup\":5000}");
+        upstream.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
+
+        DiscoverySyncData source = new DiscoverySyncData();
+        source.setSelectorId("selector-apollo");
+        source.setPluginName("divide");
+        source.setSelectorName("apollo-route");
+        source.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
+        source.setDiscoveryHandlerId("handler-apollo");
+        source.setUpstreamDataList(Collections.singletonList(upstream));
+
+        String key = NAMESPACE + "." + ApolloPathConstants.DISCOVERY_DATA_ID + ".divide.selector-apollo";
+        capturedListener.onChange(mockConfigChangeEvent(
+                key, GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source)), PropertyChangeType.MODIFIED));
+
+        source.setUpstreamDataList(Collections.emptyList());
+        capturedListener.onChange(mockConfigChangeEvent(
+                key, GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source)), PropertyChangeType.MODIFIED));
+
+        ArgumentCaptor<DiscoverySyncData> captor = ArgumentCaptor.forClass(DiscoverySyncData.class);
+        verify(discoveryUpstreamDataSubscriber, times(2)).onSubscribe(captor.capture());
+        DiscoverySyncData first = captor.getAllValues().get(0);
+        assertEquals("selector-apollo", first.getSelectorId());
+        assertNull(first.getDiscoveryHandlerId());
+        assertEquals(created, first.getUpstreamDataList().get(0).getDateCreated());
+        assertNull(first.getUpstreamDataList().get(0).getId());
+        assertTrue(captor.getAllValues().get(1).getUpstreamDataList().isEmpty());
+
+        capturedListener.onChange(mockConfigChangeEvent(key, null, PropertyChangeType.DELETED));
+        ArgumentCaptor<DiscoveryUpstreamKey> deleteCaptor = ArgumentCaptor.forClass(DiscoveryUpstreamKey.class);
+        verify(discoveryUpstreamDataSubscriber).unSubscribe(deleteCaptor.capture());
+        assertEquals("divide", deleteCaptor.getValue().pluginName());
+        assertEquals("selector-apollo", deleteCaptor.getValue().selectorId());
     }
 
     @ParameterizedTest

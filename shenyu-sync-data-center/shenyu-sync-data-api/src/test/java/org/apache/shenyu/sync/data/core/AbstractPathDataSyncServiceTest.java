@@ -17,8 +17,12 @@
 
 package org.apache.shenyu.sync.data.core;
 
+import org.apache.shenyu.common.constant.Constants;
 import org.apache.shenyu.common.constant.DefaultPathConstants;
 import org.apache.shenyu.common.dto.AppAuthData;
+import org.apache.shenyu.common.dto.DiscoverySyncData;
+import org.apache.shenyu.common.dto.DiscoverySyncPayload;
+import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
 import org.apache.shenyu.common.dto.ProxySelectorData;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.sync.data.api.AuthDataSubscriber;
@@ -35,13 +39,19 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.junit.MockitoJUnitRunner;
 
+import java.sql.Timestamp;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
 @RunWith(MockitoJUnitRunner.class)
@@ -150,6 +160,55 @@ public class AbstractPathDataSyncServiceTest {
         verify(proxySelectorDataSubscriber).unSubscribe(deleted.capture());
         assertEquals("selector-id", deleted.getValue().getId());
         assertEquals("tcp", deleted.getValue().getPluginName());
+    }
+
+    @Test
+    public void testCompactDiscoveryUpstreamPutAndEmptyClear() {
+        Timestamp created = Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 12, 0, 0));
+
+        DiscoveryUpstreamData upstream = new DiscoveryUpstreamData();
+        upstream.setId("db-row-1");
+        upstream.setDateCreated(created);
+        upstream.setDateUpdated(Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 12, 5, 0)));
+        upstream.setDiscoveryHandlerId("handler-1");
+        upstream.setProtocol("http://");
+        upstream.setUrl("10.0.0.10:8080");
+        upstream.setStatus(0);
+        upstream.setWeight(80);
+        upstream.setProps("{\"warmup\":30000}");
+        upstream.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
+
+        DiscoverySyncData source = new DiscoverySyncData();
+        source.setSelectorId("compactSelector");
+        source.setPluginName("divide");
+        source.setSelectorName("compactName");
+        source.setNamespaceId(Constants.SYS_DEFAULT_NAMESPACE_ID);
+        source.setDiscoveryHandlerId("handler-1");
+        source.setUpstreamDataList(Collections.singletonList(upstream));
+
+        String namespaceId = "/namespace";
+        String registerPath = namespaceId + DefaultPathConstants.DISCOVERY_UPSTREAM;
+        String updatePath = registerPath + "/divide/compactSelector";
+        String compactJson = GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source));
+        pathDataSyncService.event(namespaceId, updatePath, compactJson, registerPath, AbstractPathDataSyncService.EventType.PUT);
+
+        source.setUpstreamDataList(Collections.emptyList());
+        String emptyCompactJson = GsonUtils.getInstance().toJson(DiscoverySyncPayload.from(source));
+        pathDataSyncService.event(namespaceId, updatePath, emptyCompactJson, registerPath, AbstractPathDataSyncService.EventType.PUT);
+
+        ArgumentCaptor<DiscoverySyncData> captor = ArgumentCaptor.forClass(DiscoverySyncData.class);
+        verify(discoveryUpstreamDataSubscriber, times(2)).onSubscribe(captor.capture());
+        DiscoverySyncData first = captor.getAllValues().get(0);
+        assertEquals("compactSelector", first.getSelectorId());
+        assertEquals("compactName", first.getSelectorName());
+        assertNull(first.getDiscoveryHandlerId());
+        assertEquals(created, first.getUpstreamDataList().get(0).getDateCreated());
+        assertEquals("10.0.0.10:8080", first.getUpstreamDataList().get(0).getUrl());
+        assertEquals("{\"warmup\":30000}", first.getUpstreamDataList().get(0).getProps());
+        assertNull(first.getUpstreamDataList().get(0).getId());
+        assertNull(first.getUpstreamDataList().get(0).getDateUpdated());
+
+        assertTrue(captor.getAllValues().get(1).getUpstreamDataList().isEmpty());
     }
 
     // Mock implementation

@@ -69,15 +69,16 @@ public class ConfigDataCache {
     /**
      * Create a cache snapshot carrying immutable typed items without retaining duplicate JSON text.
      *
-     * @param group       the cache key
-     * @param namespaceId the namespaceId
-     * @param md5         the json md5
-     * @param data        the typed snapshot items
+     * @param group          the cache key
+     * @param namespaceId    the namespaceId
+     * @param md5            the json md5
+     * @param lastModifyTime publication timestamp
+     * @param data           the typed snapshot items
      * @return new cache snapshot
      */
     public static ConfigDataCache create(final String group, final String namespaceId,
-                                         final String md5, final List<?> data) {
-        return new ConfigDataCache(group, namespaceId, new CachedPayload(null, md5, data), System.currentTimeMillis());
+                                         final String md5, final long lastModifyTime, final List<?> data) {
+        return new ConfigDataCache(group, namespaceId, new CachedPayload(null, md5, data), lastModifyTime);
     }
     
     /**

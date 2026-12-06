@@ -60,6 +60,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -201,7 +202,7 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
     }
 
     @Override
-    protected boolean isCompactDiscoveryPayloadEnabled() {
+    public boolean isCompactDiscoveryPayloadEnabled() {
         return Objects.nonNull(httpSyncProperties) && httpSyncProperties.isCompactDiscoveryPayload();
     }
 
@@ -587,16 +588,15 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
             if (CollectionUtils.isEmpty(namespaceClients)) {
                 return;
             }
-            List<LongPollingClient> drained = new ArrayList<>(namespaceClients.size());
-            namespaceClients.drainTo(drained);
-            if (drained.isEmpty()) {
-                return;
+            List<LongPollingClient> targetClients;
+            if (trackCompact) {
+                targetClients = takeNotifiableDiscoveryClients(namespaceClients, legacyChanged, compactCache);
+            } else {
+                targetClients = new ArrayList<>(namespaceClients.size());
+                namespaceClients.drainTo(targetClients);
             }
             recordNotifiedMd5(legacyKey, legacyCache, legacyChanged);
             recordNotifiedMd5(compactKey, compactCache, compactChanged);
-            List<LongPollingClient> targetClients = trackCompact
-                    ? filterClientsByRepresentation(drained, namespaceClients, legacyChanged, compactCache)
-                    : drained;
             if (targetClients.isEmpty()) {
                 return;
             }
@@ -617,18 +617,20 @@ public class HttpLongPollingDataChangedListener extends AbstractDataChangedListe
             }
         }
 
-        private List<LongPollingClient> filterClientsByRepresentation(final List<LongPollingClient> drained,
-                                                                      final BlockingQueue<LongPollingClient> queue,
-                                                                      final boolean legacyChanged,
-                                                                      final ConfigDataCache compactCache) {
-            List<LongPollingClient> notify = new ArrayList<>(drained.size());
-            for (LongPollingClient client : drained) {
+        private List<LongPollingClient> takeNotifiableDiscoveryClients(final BlockingQueue<LongPollingClient> namespaceClients,
+                                                                       final boolean legacyChanged,
+                                                                       final ConfigDataCache compactCache) {
+            // Remove only matching clients via queue iterator so unnotified clients never leave
+            // namespaceClients and cannot lose their liveness or timeout futures during concurrent checks.
+            List<LongPollingClient> notify = new ArrayList<>();
+            Iterator<LongPollingClient> iterator = namespaceClients.iterator();
+            while (iterator.hasNext()) {
+                LongPollingClient client = iterator.next();
                 boolean shouldNotify = client.compactDiscovery
                         ? hasCompactClientDelta(client, compactCache) : legacyChanged;
                 if (shouldNotify) {
+                    iterator.remove();
                     notify.add(client);
-                } else if (!client.isCompleted.get()) {
-                    queue.offer(client);
                 }
             }
             return notify;

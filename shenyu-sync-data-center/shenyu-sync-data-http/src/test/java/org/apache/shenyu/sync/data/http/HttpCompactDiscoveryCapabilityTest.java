@@ -25,6 +25,7 @@ import org.apache.shenyu.common.dto.ConfigData;
 import org.apache.shenyu.common.dto.DiscoverySyncData;
 import org.apache.shenyu.common.dto.DiscoverySyncPayload;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
+import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.enums.ConfigGroupEnum;
 import org.apache.shenyu.common.exception.CommonErrorCode;
 import org.apache.shenyu.common.utils.GsonUtils;
@@ -59,8 +60,12 @@ import static com.github.tomakehurst.wiremock.client.WireMock.urlPathEqualTo;
 import static com.github.tomakehurst.wiremock.core.WireMockConfiguration.options;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
@@ -149,6 +154,129 @@ public final class HttpCompactDiscoveryCapabilityTest {
                 .withHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, absent()));
     }
 
+    @Test
+    public void testHttpConfigEqualsHashCodeAndToStringIncludeCompactDiscoveryPayload() {
+        HttpConfig first = baseConfig();
+        HttpConfig second = baseConfig();
+        assertEquals(first, second);
+        assertEquals(first.hashCode(), second.hashCode());
+
+        second.setCompactDiscoveryPayload(true);
+        assertNotEquals(first, second);
+        assertTrue(second.toString().contains("compactDiscoveryPayload=true"));
+    }
+
+    @Test
+    public void testMixedAdminRollingCompactToggleConvergesWithoutRefreshLoop() throws Exception {
+        WireMockServer adminB = new WireMockServer(options().dynamicPort());
+        adminB.start();
+        try {
+            stubMixedAdminA();
+            stubMixedAdminB(adminB);
+            HttpConfig config = baseConfig();
+            config.setUrl("http://localhost:" + wireMockServer.port() + ",http://localhost:" + adminB.port());
+            config.setCompactDiscoveryPayload(true);
+            service = startService(config, mock(DiscoveryUpstreamDataSubscriber.class));
+
+            awaitServerListenerParam(wireMockServer, "compact-a,200");
+            awaitServerListenerParam(adminB, "legacy-b,100");
+            Thread.sleep(500L);
+
+            assertEquals(1, wireMockServer.findAll(getRequestedFor(urlPathEqualTo("/configs/fetch"))).size());
+            assertEquals(1, adminB.findAll(getRequestedFor(urlPathEqualTo("/configs/fetch"))).size());
+        } finally {
+            adminB.stop();
+        }
+    }
+
+    @Test
+    public void testFailedPluginRefreshDoesNotCommitUnappliedDiscoveryPollStamp() {
+        wireMockServer.stubFor(get(urlPathEqualTo("/configs/fetch"))
+                .willReturn(aResponse()
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1)
+                        .withBody(fetchJson("compact-1", 100L, true, false))
+                        .withStatus(200)));
+        HttpConfig config = baseConfig();
+        config.setCompactDiscoveryPayload(true);
+        PluginDataSubscriber pluginSubscriber = mock(PluginDataSubscriber.class);
+        service = startService(config, pluginSubscriber, mock(DiscoveryUpstreamDataSubscriber.class));
+
+        String serverUrl = config.getUrl();
+        assertEquals("compact-1,100", ReflectionTestUtils.invokeMethod(
+                service, "resolveLongPollGroupValue", serverUrl, ConfigGroupEnum.DISCOVER_UPSTREAM, null));
+
+        doThrow(new RuntimeException("plugin boom")).when(pluginSubscriber).onSubscribe(any());
+        wireMockServer.stubFor(get(urlPathEqualTo("/configs/fetch"))
+                .willReturn(aResponse()
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1)
+                        .withBody(fetchJson("compact-2", 200L, true, true))
+                        .withStatus(200)));
+
+        ConfigGroupEnum[] groups = new ConfigGroupEnum[]{ConfigGroupEnum.PLUGIN, ConfigGroupEnum.DISCOVER_UPSTREAM};
+        assertThrows(RuntimeException.class, () -> ReflectionTestUtils.invokeMethod(
+                service, "doFetchGroupConfig", serverUrl, groups));
+        assertEquals("compact-1,100", ReflectionTestUtils.invokeMethod(
+                service, "resolveLongPollGroupValue", serverUrl, ConfigGroupEnum.DISCOVER_UPSTREAM, null));
+    }
+
+    private void stubMixedAdminA() {
+        wireMockServer.stubFor(get(urlPathEqualTo("/configs/fetch"))
+                .willReturn(aResponse()
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withHeader(Constants.X_SHENYU_DISCOVERY_PAYLOAD, Constants.COMPACT_DISCOVERY_PAYLOAD_V1)
+                        .withBody(fetchJson("compact-a", 200L, true))
+                        .withStatus(200)));
+        wireMockServer.stubFor(post(urlPathEqualTo("/configs/listener"))
+                .willReturn(aResponse()
+                        .withFixedDelay(150)
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withBody("{\"code\":200,\"message\":\"success\",\"data\":[]}")
+                        .withStatus(200)));
+    }
+
+    private void stubMixedAdminB(final WireMockServer adminB) {
+        adminB.stubFor(post(urlPathEqualTo("/platform/login"))
+                .willReturn(aResponse()
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withBody(loginJson())
+                        .withStatus(200)));
+        adminB.stubFor(get(urlPathEqualTo("/configs/fetch"))
+                .willReturn(aResponse()
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withBody(fetchJson("legacy-b", 100L, false))
+                        .withStatus(200)));
+        adminB.stubFor(post(urlPathEqualTo("/configs/listener"))
+                .atPriority(1)
+                .withQueryParam(ConfigGroupEnum.DISCOVER_UPSTREAM.name(), equalTo("legacy-b,100"))
+                .willReturn(aResponse()
+                        .withFixedDelay(150)
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withBody("{\"code\":200,\"message\":\"success\",\"data\":[]}")
+                        .withStatus(200)));
+        adminB.stubFor(post(urlPathEqualTo("/configs/listener"))
+                .atPriority(2)
+                .willReturn(aResponse()
+                        .withHeader(HttpHeaders.CONTENT_TYPE, ContentType.APPLICATION_JSON.toString())
+                        .withBody("{\"code\":200,\"message\":\"success\",\"data\":[\"DISCOVER_UPSTREAM\"]}")
+                        .withStatus(200)));
+    }
+
+    private void awaitServerListenerParam(final WireMockServer server, final String expectedValue) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5000L;
+        while (System.currentTimeMillis() < deadline) {
+            if (!server.findAll(postRequestedFor(urlPathEqualTo("/configs/listener"))
+                    .withQueryParam(ConfigGroupEnum.DISCOVER_UPSTREAM.name(), equalTo(expectedValue))).isEmpty()) {
+                return;
+            }
+            Thread.sleep(25L);
+        }
+        assertTrue(!server.findAll(postRequestedFor(urlPathEqualTo("/configs/listener"))
+                .withQueryParam(ConfigGroupEnum.DISCOVER_UPSTREAM.name(), equalTo(expectedValue))).isEmpty(),
+                "Expected listener param " + expectedValue + " on port " + server.port());
+    }
+
     private void awaitListenerRequest() throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5000L;
         while (System.currentTimeMillis() < deadline) {
@@ -168,6 +296,11 @@ public final class HttpCompactDiscoveryCapabilityTest {
     }
 
     private HttpSyncDataService startService(final HttpConfig config, final DiscoveryUpstreamDataSubscriber subscriber) {
+        return startService(config, mock(PluginDataSubscriber.class), subscriber);
+    }
+
+    private HttpSyncDataService startService(final HttpConfig config, final PluginDataSubscriber pluginSubscriber,
+                                             final DiscoveryUpstreamDataSubscriber subscriber) {
         OkHttpClient client = new OkHttpClient.Builder()
                 .connectTimeout(Duration.ofSeconds(3))
                 .readTimeout(Duration.ofSeconds(3))
@@ -175,7 +308,7 @@ public final class HttpCompactDiscoveryCapabilityTest {
         AccessTokenManager tokenManager = new AccessTokenManager(client, config);
         ShenyuConfig shenyuConfig = new ShenyuConfig();
         shenyuConfig.setNamespace(Constants.SYS_DEFAULT_NAMESPACE_ID);
-        return new HttpSyncDataService(config, mock(PluginDataSubscriber.class), client,
+        return new HttpSyncDataService(config, pluginSubscriber, client,
                 Collections.emptyList(), Collections.emptyList(), Collections.emptyList(),
                 Collections.singletonList(subscriber), Collections.emptyList(), tokenManager, shenyuConfig);
     }
@@ -191,6 +324,15 @@ public final class HttpCompactDiscoveryCapabilityTest {
     }
 
     private static String compactFetchJson() {
+        return fetchJson("compact-md5", 100L, true);
+    }
+
+    private static String fetchJson(final String md5, final long modifyTime, final boolean compact) {
+        return fetchJson(md5, modifyTime, compact, false);
+    }
+
+    private static String fetchJson(final String md5, final long modifyTime,
+                                    final boolean compact, final boolean includePlugin) {
         DiscoveryUpstreamData upstream = new DiscoveryUpstreamData();
         upstream.setId("row-id");
         upstream.setDateCreated(Timestamp.valueOf(LocalDateTime.of(2026, 10, 18, 14, 0, 0)));
@@ -214,8 +356,12 @@ public final class HttpCompactDiscoveryCapabilityTest {
         Map<String, Object> groups = new HashMap<>();
         for (ConfigGroupEnum group : ConfigGroupEnum.values()) {
             if (group == ConfigGroupEnum.DISCOVER_UPSTREAM) {
-                groups.put(group.name(), new ConfigData<>("compact-md5", 100L,
-                        Collections.singletonList(DiscoverySyncPayload.from(source))));
+                groups.put(group.name(), compact
+                        ? new ConfigData<>(md5, modifyTime, Collections.singletonList(DiscoverySyncPayload.from(source)))
+                        : new ConfigData<>(md5, modifyTime, Collections.singletonList(source)));
+            } else if (includePlugin && group == ConfigGroupEnum.PLUGIN) {
+                PluginData plugin = PluginData.builder().id("p1").name("divide").enabled(true).build();
+                groups.put(group.name(), new ConfigData<>("plugin-" + md5, modifyTime, Collections.singletonList(plugin)));
             } else {
                 groups.put(group.name(), new ConfigData<>("empty-md5", 100L, Collections.emptyList()));
             }

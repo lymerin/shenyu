@@ -63,6 +63,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.OptionalInt;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -81,6 +83,12 @@ public class HttpSyncDataService implements SyncDataService {
 
     private static final AtomicBoolean RUNNING = new AtomicBoolean(false);
 
+    private static final String JSON_DATA_KEY = "data";
+
+    private static final String JSON_MD5_KEY = "md5";
+
+    private static final String JSON_LAST_MODIFY_TIME_KEY = "lastModifyTime";
+
     private ExecutorService executor;
 
     private final List<String> serverList;
@@ -94,6 +102,10 @@ public class HttpSyncDataService implements SyncDataService {
     private final ShenyuConfig shenyuConfig;
 
     private final boolean compactDiscoveryPayload;
+
+    private final ConcurrentMap<String, Boolean> serverCompactDiscovery = new ConcurrentHashMap<>();
+
+    private final ConcurrentMap<Boolean, DiscoveryStamp> discoveryPollStamps = new ConcurrentHashMap<>();
 
     /**
      * Port of the application listener. Zero until the server initialization event.
@@ -192,6 +204,7 @@ public class HttpSyncDataService implements SyncDataService {
         String url = server + Constants.SHENYU_ADMIN_PATH_CONFIGS_FETCH + "?" + StringUtils.removeEnd(params.toString(), "&");
         LOG.info("request configs: [{}]", url);
         String json;
+        boolean servedCompact = false;
         Request.Builder requestBuilder = new Request.Builder().url(url)
                 .addHeader(Constants.X_ACCESS_TOKEN, this.accessTokenManager.getAccessToken())
                 .get();
@@ -205,6 +218,8 @@ public class HttpSyncDataService implements SyncDataService {
                 LOG.warn(message);
                 throw new ShenyuException(message);
             }
+            servedCompact = this.compactDiscoveryPayload
+                    && Constants.COMPACT_DISCOVERY_PAYLOAD_V1.equals(response.header(Constants.X_SHENYU_DISCOVERY_PAYLOAD));
             ResponseBody responseBody = response.body();
             Assert.notNull(responseBody, "Resolve response responseBody failed.");
             json = responseBody.string();
@@ -213,15 +228,55 @@ public class HttpSyncDataService implements SyncDataService {
             LOG.warn(message);
             throw new ShenyuException(message, e);
         }
-        // update local cache
+        // Commit polling stamps only after cache/subscriber refresh succeeds so partial fetch failures
+        // never acknowledge unapplied Discovery configurations.
         boolean updated = this.updateCacheWithJson(json);
-        if (updated) {
+        boolean representationSwitched = recordFetchedDiscoveryStamp(server, json, servedCompact);
+        if (updated || representationSwitched) {
             LOG.debug("get latest configs: [{}]", json);
             return;
         }
         // not updated. it is likely that the current config server has not been updated yet. wait a moment.
         LOG.info("The config of the server[{}] has not been updated or is out of date. Wait for listening for changes again.", server);
         ThreadUtils.sleep(TimeUnit.SECONDS, 5);
+    }
+
+    private boolean recordFetchedDiscoveryStamp(final String server, final String json, final boolean servedCompact) {
+        if (!this.compactDiscoveryPayload) {
+            return false;
+        }
+        JsonObject root = GsonUtils.getGson().fromJson(json, JsonObject.class);
+        if (Objects.isNull(root) || !root.has(JSON_DATA_KEY) || !root.get(JSON_DATA_KEY).isJsonObject()) {
+            return false;
+        }
+        JsonElement discoveryNode = root.getAsJsonObject(JSON_DATA_KEY).get(ConfigGroupEnum.DISCOVER_UPSTREAM.name());
+        if (Objects.isNull(discoveryNode) || !discoveryNode.isJsonObject()) {
+            return false;
+        }
+        JsonObject discoveryObj = discoveryNode.getAsJsonObject();
+        if (!discoveryObj.has(JSON_MD5_KEY) || !discoveryObj.has(JSON_LAST_MODIFY_TIME_KEY)) {
+            return false;
+        }
+        DiscoveryStamp fetchedStamp = new DiscoveryStamp(
+                discoveryObj.get(JSON_MD5_KEY).getAsString(), discoveryObj.get(JSON_LAST_MODIFY_TIME_KEY).getAsLong());
+        DiscoveryStamp previousStamp = discoveryPollStamps.get(servedCompact);
+        DiscoveryStamp updatedStamp = discoveryPollStamps.merge(servedCompact, fetchedStamp, HttpSyncDataService::preferFresherStamp);
+        boolean stampAdvanced = !Objects.equals(updatedStamp, previousStamp) && discoveryPollStamps.containsKey(!servedCompact);
+        Boolean previousServer = serverCompactDiscovery.put(server, servedCompact);
+        boolean serverSwitched = Objects.isNull(previousServer)
+                ? discoveryPollStamps.containsKey(!servedCompact)
+                : previousServer.booleanValue() != servedCompact;
+        return serverSwitched || stampAdvanced;
+    }
+
+    private static DiscoveryStamp preferFresherStamp(final DiscoveryStamp existing, final DiscoveryStamp incoming) {
+        if (incoming.lastModifyTime() > existing.lastModifyTime()) {
+            return incoming;
+        }
+        if (incoming.lastModifyTime() == existing.lastModifyTime() && !Objects.equals(incoming.md5(), existing.md5())) {
+            return incoming;
+        }
+        return existing;
     }
 
 
@@ -234,15 +289,14 @@ public class HttpSyncDataService implements SyncDataService {
     private boolean updateCacheWithJson(final String json) {
         JsonObject jsonObject = GsonUtils.getGson().fromJson(json, JsonObject.class);
         // if the config cache will be updated?
-        return factory.executor(jsonObject.getAsJsonObject("data"));
+        return factory.executor(jsonObject.getAsJsonObject(JSON_DATA_KEY));
     }
 
     private void doLongPolling(final String server) {
         MultiValueMap<String, String> params = new LinkedMultiValueMap<>(8);
         for (ConfigGroupEnum group : ConfigGroupEnum.values()) {
-            ConfigData<?> cacheConfig = factory.cacheConfigData(group);
-            if (Objects.nonNull(cacheConfig)) {
-                String value = String.join(",", cacheConfig.getMd5(), String.valueOf(cacheConfig.getLastModifyTime()));
+            String value = resolveLongPollGroupValue(server, group, factory.cacheConfigData(group));
+            if (Objects.nonNull(value)) {
                 params.put(group.name(), Lists.newArrayList(value));
             }
         }
@@ -282,7 +336,7 @@ public class HttpSyncDataService implements SyncDataService {
             if (Objects.isNull(responseFromServer) || responseFromServer.isJsonNull()) {
                 return;
             }
-            JsonElement element = responseFromServer.getAsJsonObject().get("data");
+            JsonElement element = responseFromServer.getAsJsonObject().get(JSON_DATA_KEY);
             if (Objects.isNull(element) || element.isJsonNull()) {
                 return;
             }
@@ -298,6 +352,18 @@ public class HttpSyncDataService implements SyncDataService {
             LOG.info("Group config changed: {}", Arrays.toString(changedGroups));
             this.doFetchGroupConfig(server, changedGroups);
         }
+    }
+
+    private String resolveLongPollGroupValue(final String server, final ConfigGroupEnum group, final ConfigData<?> cacheConfig) {
+        if (group == ConfigGroupEnum.DISCOVER_UPSTREAM && this.compactDiscoveryPayload) {
+            Boolean serverCompact = serverCompactDiscovery.get(server);
+            DiscoveryStamp stamp = Objects.nonNull(serverCompact) ? discoveryPollStamps.get(serverCompact) : null;
+            if (Objects.nonNull(stamp)) {
+                return String.join(",", stamp.md5(), String.valueOf(stamp.lastModifyTime()));
+            }
+        }
+        return Objects.isNull(cacheConfig) ? null
+                : String.join(",", cacheConfig.getMd5(), String.valueOf(cacheConfig.getLastModifyTime()));
     }
 
     @Override
@@ -343,5 +409,8 @@ public class HttpSyncDataService implements SyncDataService {
             }
             LOG.warn("Stop http long polling.");
         }
+    }
+
+    private record DiscoveryStamp(String md5, long lastModifyTime) {
     }
 }

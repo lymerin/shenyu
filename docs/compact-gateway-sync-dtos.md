@@ -66,10 +66,10 @@ Internal Admin contracts (`DataChangedEvent`, `ClusterDataChangedEventForwarder`
 | Sync channel | Admin flag (default `false`) | Gateway negotiation / requirement | Mixed legacy + compact fleet |
 | --- | --- | --- | --- |
 | WebSocket (V1, V2 `MYSELF_SYNC_V2`, `DELETE`) | `shenyu.sync.websocket.compact-discovery-payload` | Opt-in `shenyu.sync.websocket.compact-discovery-payload: true` advertises `X-Shenyu-Discovery-Payload: compact-v1` on handshake | Supported per connection in the same namespace; unused variants are not serialized |
-| HTTP long-polling (`/configs/fetch`, `/configs/listener`) | `shenyu.sync.http.compact-discovery-payload` | Opt-in `shenyu.sync.http.compact-discovery-payload: true` sends `X-Shenyu-Discovery-Payload: compact-v1` | Supported per request via representation-isolated `ConfigDataCache`/MD5 and per-client `DataChangeTask` wakeup |
+| HTTP long-polling (`/configs/fetch`, `/configs/listener`) | `shenyu.sync.http.compact-discovery-payload` | Opt-in `shenyu.sync.http.compact-discovery-payload: true` sends `X-Shenyu-Discovery-Payload: compact-v1` | Supported per request via representation-isolated `ConfigDataCache`/MD5 and per-client `DataChangeTask` wakeup; `/configs/fetch` echoes `X-Shenyu-Discovery-Payload: compact-v1` when Admin serves compact payloads, and `HttpSyncDataService` remembers per-Admin representation stamps so rolling toggles between legacy and compact Admins converge without 5s reload loops |
 | Registry (`zookeeper`, `etcd`, `nacos`, `apollo`) | `shenyu.sync.<channel>.compact-discovery-payload` | Built-in gateways decode compact JSON into `DiscoverySyncData` with identical paths/keys and no gateway config change | Shared registry store — opt-in applies fleet-wide after auditing external plugins/WASM guests |
 
-Rollback on any channel requires only setting `compact-discovery-payload: false` and reconnecting/resynchronizing.
+Rollback on any channel requires only setting `compact-discovery-payload: false` and reconnecting/resynchronizing. During a rolling Admin enablement or rollback over HTTP long-polling, gateways automatically isolate polling stamps per Admin node based on whether `/configs/fetch` echoes `X-Shenyu-Discovery-Payload: compact-v1`, avoiding repeated 5-second reload loops while Admin flags temporarily differ.
 
 ## 3. Reproducible Multi-Channel Benchmark
 
