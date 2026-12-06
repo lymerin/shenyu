@@ -20,6 +20,8 @@ package org.apache.shenyu.springboot.starter.k8s;
 import io.kubernetes.client.extended.controller.Controller;
 import io.kubernetes.client.extended.controller.ControllerManager;
 import io.kubernetes.client.extended.controller.DefaultController;
+import io.kubernetes.client.extended.controller.builder.ControllerBuilder;
+import io.kubernetes.client.extended.controller.builder.DefaultControllerBuilder;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.SharedInformerFactory;
 import io.kubernetes.client.informer.cache.Cache;
@@ -37,22 +39,31 @@ import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.reconciler.EndpointsReconciler;
 import org.apache.shenyu.k8s.reconciler.IngressReconciler;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.DependsOn;
 import org.springframework.core.env.Environment;
 
+import java.lang.reflect.Method;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -186,6 +197,36 @@ public final class IngressControllerConfigurationTest {
                 apiClient, sharedInformerFactory, KubernetesDiscoveryMode.ENDPOINTSLICE, allEnv);
         assertThat(((EndpointSliceDiscovery) allDiscovery).getIpFamilyPolicy(),
                 is(KubernetesIpFamilyPolicy.ALL));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testIngressControllerWaitsForDiscoveryInformerSync() throws Exception {
+        Method ingressControllerMethod = IngressControllerConfiguration.class.getMethod("ingressController",
+                SharedInformerFactory.class, IngressReconciler.class, ShenyuKubernetesControllerProperties.class);
+        DependsOn dependsOn = ingressControllerMethod.getAnnotation(DependsOn.class);
+        assertThat(Arrays.asList(dependsOn.value()), hasItem("serviceEndpointDiscovery"));
+
+        SharedInformerFactory sharedInformerFactory = mock(SharedInformerFactory.class);
+        SharedIndexInformer<V1Ingress> ingressInformer = mock(SharedIndexInformer.class);
+        SharedIndexInformer<V1EndpointSlice> sliceInformer = mock(SharedIndexInformer.class);
+        when(sharedInformerFactory.getExistingSharedIndexInformer(V1Ingress.class)).thenReturn(ingressInformer);
+        when(sharedInformerFactory.getExistingSharedIndexInformer(V1EndpointSlice.class)).thenReturn(sliceInformer);
+        when(sliceInformer.hasSynced()).thenReturn(false, true);
+
+        DefaultControllerBuilder spyBuilder = spy(ControllerBuilder.defaultBuilder(sharedInformerFactory));
+        ShenyuKubernetesControllerProperties properties = new ShenyuKubernetesControllerProperties();
+        try (MockedStatic<ControllerBuilder> controllerBuilder = mockStatic(ControllerBuilder.class)) {
+            controllerBuilder.when(() -> ControllerBuilder.defaultBuilder(sharedInformerFactory)).thenReturn(spyBuilder);
+            controllerBuilder.when(() -> ControllerBuilder.controllerWatchBuilder(eq(V1Ingress.class), any()))
+                    .thenCallRealMethod();
+            configuration.ingressController(sharedInformerFactory, mock(IngressReconciler.class), properties);
+        }
+
+        ArgumentCaptor<Supplier<Boolean>> readyCaptor = ArgumentCaptor.forClass(Supplier.class);
+        verify(spyBuilder).withReadyFunc(readyCaptor.capture());
+        assertThat(readyCaptor.getValue().get(), is(false));
+        assertThat(readyCaptor.getValue().get(), is(true));
     }
 
     @Configuration

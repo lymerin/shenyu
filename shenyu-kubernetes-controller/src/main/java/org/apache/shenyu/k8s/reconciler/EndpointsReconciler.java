@@ -25,6 +25,8 @@ import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiClient;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1Ingress;
+import io.kubernetes.client.openapi.models.V1IngressBackend;
+import io.kubernetes.client.openapi.models.V1IngressServiceBackend;
 import io.kubernetes.client.openapi.models.V1Service;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.shenyu.common.dto.DiscoveryUpstreamData;
@@ -171,9 +173,36 @@ public class EndpointsReconciler implements Reconciler {
             }
             V1Ingress ingress = ingressLister.namespace(relation.getIngressNamespace()).get(relation.getIngressName());
             List<ResolvedEndpoint> matched = selectEndpoints(snapshot, service, relation.getPort());
+            if (matched.isEmpty()) {
+                matched = resolveDefaultBackendFallback(endpointDiscovery, serviceLister,
+                        relation.getIngressNamespace(), ingress);
+            }
             SelectorPayload payload = buildSelectorPayload(matched, pluginName, ingress);
             applySelectorPayload(totalSelectors, selectorIdList, payload);
         }
+    }
+
+    static List<ResolvedEndpoint> resolveDefaultBackendFallback(final ServiceEndpointDiscovery discovery,
+                                                              final Lister<V1Service> serviceLister,
+                                                              final String namespace,
+                                                              final V1Ingress ingress) {
+        if (Objects.isNull(discovery) || Objects.isNull(ingress) || Objects.isNull(ingress.getSpec())) {
+            return List.of();
+        }
+        V1IngressBackend defaultBackend = ingress.getSpec().getDefaultBackend();
+        if (Objects.isNull(defaultBackend) || Objects.isNull(defaultBackend.getService())) {
+            return List.of();
+        }
+        V1IngressServiceBackend defaultServiceBackend = defaultBackend.getService();
+        String defaultServiceName = defaultServiceBackend.getName();
+        IngressBackendPort backendPort = IngressBackendPort.from(defaultServiceBackend.getPort());
+        if (Objects.isNull(defaultServiceName) || Objects.isNull(backendPort)) {
+            return List.of();
+        }
+        Lister<V1Service> nsLister = Objects.nonNull(serviceLister) ? serviceLister.namespace(namespace) : null;
+        V1Service defaultService = Objects.nonNull(nsLister) ? nsLister.get(defaultServiceName) : null;
+        ServiceEndpointSnapshot snapshot = discovery.resolve(namespace, defaultServiceName, defaultService);
+        return snapshot.selectForIngressPort(defaultService, backendPort, ServiceEndpointSnapshot.DEFAULT_PROTOCOL);
     }
 
     private List<ResolvedEndpoint> selectEndpoints(final ServiceEndpointSnapshot snapshot,

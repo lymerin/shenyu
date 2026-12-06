@@ -277,11 +277,14 @@ public class WebSocketParser implements K8sResourceParser<V1Ingress> {
                 .logged(false)
                 .continued(true)
                 .conditionList(conditionList).build();
+        String declaredServiceName = extractServiceName(path.getBackend());
         List<WebSocketUpstream> upstreamList = parseUpstream(path.getBackend(), namespace);
-        String backendServiceName = extractServiceName(path.getBackend());
+        String backendServiceName = declaredServiceName;
         if (upstreamList.isEmpty() && !webSocketUpstream.upstreams().isEmpty()) {
             upstreamList = webSocketUpstream.upstreams();
-            backendServiceName = webSocketUpstream.serviceName();
+            if (Objects.isNull(declaredServiceName)) {
+                backendServiceName = webSocketUpstream.serviceName();
+            }
         }
         selectorData.setHandle(GsonUtils.getInstance().toJson(upstreamList));
 

@@ -94,9 +94,12 @@ Consequences that the rest of this document depends on:
   `services`, `discovery.k8s.io/v1` `endpointslices` (or legacy core `endpoints` when falling back),
   and Gateway API resources. Backend discovery defaults to `shenyu.k8s.discovery.mode=AUTO`
   (probes `discovery.k8s.io/v1` EndpointSlices on Kubernetes >= 1.21 and falls back to legacy
-  `core/v1` Endpoints with a warning if unavailable or unauthorized; set `ENDPOINTSLICE` to fail
-  fast or `ENDPOINTS` to force legacy mode). Namespace and active discovery informer sync
-  participate in `k8sCacheReadiness`; their lifecycle is owned by the HTTPRoute informer factory.
+  `core/v1` Endpoints with a warning if unavailable, unauthorized, or persistently failing; set
+  `ENDPOINTSLICE` to fail fast or `ENDPOINTS` to force legacy mode). Dual-stack Services default to
+  `shenyu.k8s.discovery.ip-family-policy=PRIMARY` (selecting `Service.spec.ipFamilies[0]`, or
+  IPv4-first when Service metadata is absent); set `ALL` to publish all configured families.
+  Namespace and active discovery informer sync participate in `k8sCacheReadiness`; their lifecycle is
+  owned by the HTTPRoute informer factory.
 
 ## 3. Resource support
 
@@ -154,7 +157,7 @@ where they exist, because that is what decides whether a gap can block core conf
 | `spec.rules[].backendRefs[].port` | Required when the Service has more than one port; omitted with a single-port Service is resolved from it. |
 | `spec.rules[].backendRefs[].weight` | Honoured, default `1`, `0` removes the backend from rotation. Weights are spread proportionally across endpoints, so replica count does not distort the split. |
 | `spec.rules[].backendRefs[].namespace` | Requires a `ReferenceGrant`, otherwise `ResolvedRefs=False`, `RefNotPermitted` — the correct reason for this condition. |
-| Backend resolution | Ready addresses from the Service's `Endpoints`; numeric and named `targetPort` are resolved via the Service spec. No ready address → `ResolvedRefs=False`, `BackendNotFound`. Services whose endpoints exist only as manually created `EndpointSlice` objects are not resolved (§7.5). |
+| Backend resolution | Routable addresses from `discovery.k8s.io/v1` `EndpointSlice` (default, including manually created slices) or legacy `core/v1` `Endpoints` fallback; numeric and named `targetPort` are resolved via the Service spec per slice, and dual-stack selection honours `Service.spec.ipFamilies` + `shenyu.k8s.discovery.ip-family-policy`. `terminating` endpoints never admit new traffic even when `publishNotReadyAddresses=true` (draining endpoints serve in-flight traffic only). No routable address → `ResolvedRefs=False`, `BackendNotFound`. |
 | `spec.rules[].filters` | **Not supported at all.** Any filter on a rule removes the route's whole config and sets `Accepted=False`, `UnsupportedValue`. At v1.5.1 a core test requires `RequestHeaderModifier` and another requires `RequestRedirect` (§7.3). |
 | `spec.rules[].backendRefs[].filters` | **Silently ignored** (see §5.2). The spec marks this implementation-specific, so ignoring it is permitted — but then it must be documented, which is what this row does. |
 | `spec.rules[].retry` | **Silently ignored** (see §5.2). The data plane always uses 3 retries. API level: Extended. |
@@ -218,7 +221,7 @@ Unsupported input falls into three classes. The classification is deliberate and
 | Input | Outcome |
 | --- | --- |
 | Route-level `filters` | Route config removed entirely, `Accepted=False` / `UnsupportedValue`. |
-| Non-Service `backendRef`, missing Service/Endpoints, denied cross-namespace reference | Only that backend is dropped; its declared weight becomes a fail-target (`127.0.0.1:1`, connection refused) so the invalid share fails instead of silently re-flowing onto healthy backends. `ResolvedRefs=False` with `InvalidKind` / `BackendNotFound` / `RefNotPermitted`. |
+| Non-Service `backendRef`, missing Service/EndpointSlice/Endpoints, denied cross-namespace reference | Only that backend is dropped; its declared weight becomes a fail-target (`127.0.0.1:1`, connection refused) so the invalid share fails instead of silently re-flowing onto healthy backends. `ResolvedRefs=False` with `InvalidKind` / `BackendNotFound` / `RefNotPermitted`. |
 | Namespace selector mismatch, missing Namespace or malformed selector; disallowed route kind | Route not attached to that listener, `Accepted=False` with `NotAllowedByListeners` if no other listener accepts. |
 | Listener with unsupported protocol or port, unmatched `sectionName`/port | Route not attached, `Accepted=False` with `UnsupportedProtocol` / `PortUnavailable` / `UnsupportedValue`. |
 
@@ -298,7 +301,6 @@ a gap in §7:
 | `HTTPRouteRedirectHostAndStatus` | §7.3 no filters |
 | `HTTPRouteInvalidParentRefNotMatchingSectionName`, `HTTPRouteInvalidParentRefNotMatchingListenerPort`, `HTTPRouteInvalidParentRefSectionNameNotMatchingPort` | §7.4 wrong `Accepted` reason (`NoMatchingParent` expected) |
 | `HTTPRouteInvalidCrossNamespaceParentRef` | §7.4 wrong `Accepted` reason (`NotAllowedByListeners` expected) |
-| `HTTPRouteServiceTypes` | §7.5 `Endpoints`-only backend resolution |
 
 A full run of the *Extended* suite (response header modification, rewrites,
 mirrors, CORS, backend-scoped filters, `TLSRoute`-dependent cases such as
@@ -312,7 +314,7 @@ green job with silently skipped features is worse than a red job.
 
 ## 7. Known limitations / open gaps
 
-Ordered by what blocks what. §7.1–§7.5 each block the core `GATEWAY-HTTP` run; the rest are
+Ordered by what blocks what. §7.1–§7.4 each block the core `GATEWAY-HTTP` run; the rest are
 correctness or completeness gaps to be scheduled. Everything here was verified against the source
 of this repository and, where it concerns the specification, against Gateway API v1.5.1.
 
@@ -355,13 +357,12 @@ selectors and route kinds. Unmatched parent sections/ports still report `Unsuppo
 status alignment is tracked separately in #8163 / PR #8239. `RefNotPermitted` remains reserved
 for denied backend references in `ResolvedRefs`. No official conformance result is claimed.
 
-### 7.5 Backends are resolved only from `Endpoints` *(blocks conformance)*
+### 7.5 Legacy `Endpoints` fallback mode *(resolved in default `AUTO` / `ENDPOINTSLICE` modes)*
 
-`HttpRouteParser` reads `V1Endpoints`. The core test `HTTPRouteServiceTypes` relies on Services
-whose endpoints exist **only as manually created `EndpointSlice` objects** (no `Endpoints`
-object), so ShenYu reports `ResolvedRefs=False`/`BackendNotFound` and the test fails. Separately,
-`Endpoints` is deprecated upstream, so this is both a conformance blocker and a migration to
-schedule.
+Backend resolution now defaults to `discovery.k8s.io/v1` `EndpointSlice` (`shenyu.k8s.discovery.mode=AUTO`),
+resolving Services whose endpoints exist only as manually created `EndpointSlice` objects (`HTTPRouteServiceTypes`).
+Legacy `core/v1` `Endpoints` remains only as an automatic fallback when RBAC or Kubernetes < 1.21 lacks
+`EndpointSlice` support, or when explicitly forced via `shenyu.k8s.discovery.mode=ENDPOINTS`.
 
 ### 7.6 No cross-Route tie-break
 

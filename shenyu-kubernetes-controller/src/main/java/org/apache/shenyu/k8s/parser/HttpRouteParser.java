@@ -131,15 +131,6 @@ public class HttpRouteParser {
     }
 
     /**
-     * Whether the underlying backend discovery cache has completed initial sync.
-     *
-     * @return true when synced
-     */
-    public boolean isDiscoverySynced() {
-        return endpointDiscovery.hasSynced();
-    }
-
-    /**
      * Parse the HTTPRoute into a ShenYu config snapshot.
      * @param httpRoute the route object
      * @param hostnames effective hostnames (route × listener intersection); empty means "any host"

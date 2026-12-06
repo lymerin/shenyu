@@ -637,6 +637,10 @@ public class IngressReconciler implements Reconciler {
         String namespace = Objects.requireNonNull(v1Ingress.getMetadata()).getNamespace();
         String ingressName = v1Ingress.getMetadata().getName();
         List<ResolvedEndpoint> matched = selectServiceEndpoints(discovery, namespace, serviceEntry);
+        if (matched.isEmpty()) {
+            matched = EndpointsReconciler.resolveDefaultBackendFallback(
+                    discovery, ingressParser.getServiceLister(), namespace, v1Ingress);
+        }
         if (matched.isEmpty() && !discovery.hasSynced()) {
             return;
         }

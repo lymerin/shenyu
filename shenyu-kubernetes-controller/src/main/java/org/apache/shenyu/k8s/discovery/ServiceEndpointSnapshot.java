@@ -188,17 +188,19 @@ public final class ServiceEndpointSnapshot {
     public List<ResolvedEndpoint> selectForIngressPort(final V1Service service,
                                                        final IngressBackendPort backendPort,
                                                        final String protocol) {
-        List<ResolvedEndpoint> matched = selectForPort(service, backendPort, protocol);
-        if (!matched.isEmpty()) {
-            return matched;
+        String expectedProtocol = normalizeProtocol(protocol);
+        List<V1ServicePort> servicePorts = extractServicePorts(service, expectedProtocol);
+        if (!servicePorts.isEmpty() && Objects.nonNull(selectServicePort(servicePorts, backendPort))) {
+            // Service.spec.ports explicitly matched backendPort; retain empty when endpoints are currently absent.
+            return selectForPort(service, backendPort, expectedProtocol);
         }
-        if (Objects.nonNull(service) && Objects.nonNull(backendPort)) {
-            matched = selectForPort(null, backendPort, protocol);
-            if (!matched.isEmpty()) {
-                return matched;
+        if (Objects.nonNull(backendPort)) {
+            List<ResolvedEndpoint> directMatched = selectForPort(null, backendPort, expectedProtocol);
+            if (!directMatched.isEmpty()) {
+                return directMatched;
             }
         }
-        return selectForPort(null, null, protocol);
+        return selectForPort(null, null, expectedProtocol);
     }
 
     /**
@@ -338,8 +340,8 @@ public final class ServiceEndpointSnapshot {
                 return portNumber.equals(endpoint.port());
             }
             if (Objects.nonNull(targetPortName)) {
-                return targetPortName.equals(endpoint.portName())
-                        || (Objects.isNull(servicePortName) && Objects.isNull(endpoint.portName()));
+                return Objects.isNull(endpoint.portName())
+                        || (Objects.isNull(servicePortName) && targetPortName.equals(endpoint.portName()));
             }
             return false;
         }

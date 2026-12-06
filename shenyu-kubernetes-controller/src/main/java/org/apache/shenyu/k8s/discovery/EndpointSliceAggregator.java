@@ -38,6 +38,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Pure, stateless aggregator that turns Kubernetes {@code discovery.k8s.io/v1} {@link V1EndpointSlice}
@@ -48,6 +50,10 @@ public final class EndpointSliceAggregator {
     public static final String SERVICE_NAME_LABEL = "kubernetes.io/service-name";
 
     private static final String SERVICE_KIND = "Service";
+
+    private static final int MAX_LOGGED_UNSUPPORTED_SLICES = 1024;
+
+    private static final Set<String> LOGGED_UNSUPPORTED_SLICES = ConcurrentHashMap.newKeySet();
 
     private static final Logger LOG = LoggerFactory.getLogger(EndpointSliceAggregator.class);
 
@@ -174,25 +180,43 @@ public final class EndpointSliceAggregator {
                                      final Map<EndpointKey, Map<String, Candidate>> groupedByIdentity) {
         EndpointAddressFamily family = EndpointAddressFamily.fromKubernetesValue(slice.getAddressType());
         if (Objects.isNull(family)) {
-            LOG.warn("Skipping EndpointSlice {} with unsupported addressType '{}'",
-                    sliceName(slice), slice.getAddressType());
+            logUnsupportedAddressType(slice);
             return;
         }
-        if (!allowedFamilies.contains(family)) {
+        if (!allowedFamilies.contains(family) || CollectionUtils.isEmpty(slice.getEndpoints())) {
             return;
         }
-        List<DiscoveryV1EndpointPort> validPorts = extractValidPorts(slice.getPorts());
-        if (validPorts.isEmpty() || CollectionUtils.isEmpty(slice.getEndpoints())) {
+        List<DiscoveryV1EndpointPort> rawPorts = slice.getPorts();
+        boolean portless = CollectionUtils.isEmpty(rawPorts);
+        List<DiscoveryV1EndpointPort> validPorts = portless ? List.of() : extractValidPorts(rawPorts);
+        if (!portless && validPorts.isEmpty()) {
             return;
         }
         SliceContext context = new SliceContext(
                 family, validPorts, publishNotReady, new SliceMeta(sliceName(slice), sliceCreationTime(slice)), groupedByIdentity);
         for (V1Endpoint endpoint : slice.getEndpoints()) {
-            collectEndpoint(endpoint, context);
+            collectEndpoint(endpoint, context, portless);
         }
     }
 
-    private static void collectEndpoint(final V1Endpoint endpoint, final SliceContext context) {
+    private static void logUnsupportedAddressType(final V1EndpointSlice slice) {
+        V1ObjectMeta metadata = slice.getMetadata();
+        String namespace = Objects.nonNull(metadata) && Objects.nonNull(metadata.getNamespace())
+                ? metadata.getNamespace() : "";
+        String name = sliceName(slice);
+        String key = namespace + "/" + name + ":" + slice.getAddressType();
+        if (LOGGED_UNSUPPORTED_SLICES.size() < MAX_LOGGED_UNSUPPORTED_SLICES && LOGGED_UNSUPPORTED_SLICES.add(key)) {
+            LOG.warn("Skipping EndpointSlice {}/{} with unsupported addressType '{}'",
+                    namespace, name, slice.getAddressType());
+        } else {
+            LOG.debug("Skipping EndpointSlice {}/{} with unsupported addressType '{}'",
+                    namespace, name, slice.getAddressType());
+        }
+    }
+
+    private static void collectEndpoint(final V1Endpoint endpoint,
+                                        final SliceContext context,
+                                        final boolean portless) {
         if (Objects.isNull(endpoint) || CollectionUtils.isEmpty(endpoint.getAddresses())) {
             return;
         }
@@ -205,10 +229,30 @@ public final class EndpointSliceAggregator {
                         context.family().kubernetesValue(), rawAddress, context.sliceMeta().name());
                 continue;
             }
+            if (portless) {
+                addOrMergePortlessCandidate(normalized, conditions, targetUid, context);
+                continue;
+            }
             for (DiscoveryV1EndpointPort port : context.ports()) {
                 addOrMergeCandidate(normalized, port, conditions, targetUid, context);
             }
         }
+    }
+
+    private static void addOrMergePortlessCandidate(final String normalizedAddress,
+                                                    final EndpointConditions conditions,
+                                                    final String targetUid,
+                                                    final SliceContext context) {
+        ResolvedEndpoint resolved = new ResolvedEndpoint(
+                normalizedAddress, context.family(), 0, null, ServiceEndpointSnapshot.DEFAULT_PROTOCOL,
+                conditions.ready(), conditions.serving(), conditions.terminating(),
+                conditions.routable(), targetUid);
+        EndpointKey key = new EndpointKey(normalizedAddress, 0, ServiceEndpointSnapshot.DEFAULT_PROTOCOL, null);
+        String identityGroup = Objects.requireNonNullElse(targetUid, "");
+        Candidate candidate = new Candidate(resolved, context.sliceMeta(), conditions.publishNotReady());
+        context.groupedByIdentity()
+                .computeIfAbsent(key, k -> new LinkedHashMap<>())
+                .merge(identityGroup, candidate, EndpointSliceAggregator::mergeSameIdentityCandidate);
     }
 
     private static void addOrMergeCandidate(final String normalizedAddress,

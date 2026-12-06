@@ -213,12 +213,15 @@ public class DivideIngressParser implements K8sResourceParser<V1Ingress> {
                 .logged(false)
                 .continued(true)
                 .conditionList(conditionList).build();
+        String declaredServiceName = extractServiceName(path.getBackend());
         ResolvedUpstreamSet resolved = resolveUpstreamSet(path.getBackend(), namespace, annotations);
-        String backendServiceName = Objects.nonNull(resolved.serviceName())
-                ? resolved.serviceName() : extractServiceName(path.getBackend());
+        String backendServiceName = Objects.nonNull(declaredServiceName)
+                ? declaredServiceName : resolved.serviceName();
         if (resolved.upstreams().isEmpty() && !defaultUpstream.upstreams().isEmpty()) {
             resolved = defaultUpstream;
-            backendServiceName = defaultUpstream.serviceName();
+            if (Objects.isNull(declaredServiceName)) {
+                backendServiceName = defaultUpstream.serviceName();
+            }
         }
         selectorData.setHandle(GsonUtils.getInstance().toJson(resolved.upstreams()));
         RuleData ruleData = buildDivideRuleData(pathPath, conditionList, annotations);

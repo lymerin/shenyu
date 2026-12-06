@@ -267,6 +267,67 @@ public final class IngressEndpointSliceWiringTest {
         }
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testTempDefaultBackendFallbackRefreshesWhenDeclaredServiceRecovers() {
+        Cache<V1EndpointSlice> sliceCache = new Cache<>();
+        final EndpointSliceDiscovery discovery = new EndpointSliceDiscovery(mockSliceInformer(sliceCache, true));
+        sliceCache.add(slice("fb-ns", "def-1", "def-svc", "IPv4",
+                List.of(new DiscoveryV1EndpointPort().port(8080).protocol("TCP")),
+                List.of(endpoint("10.0.9.1", "uid-def", true, true, false))));
+
+        Cache<V1Ingress> ingressCache = new Cache<>();
+        ingressCache.add(new V1IngressBuilder()
+                .withNewMetadata().withNamespace("fb-ns").withName("fb-ing").endMetadata()
+                .withNewSpec()
+                .withIngressClassName(IngressConstants.SHENYU_INGRESS_CLASS)
+                .withNewDefaultBackend().withNewService().withName("def-svc")
+                .withNewPort().withNumber(8080).endPort().endService().endDefaultBackend()
+                .withRules(new V1IngressRuleBuilder().withNewHttp()
+                        .addToPaths(new V1HTTPIngressPathBuilder().withPath("/api").withPathType("Prefix")
+                                .withNewBackend().withNewService().withName("api-svc")
+                                .withNewPort().withNumber(8080).endPort().endService().endBackend().build())
+                        .endHttp().build())
+                .endSpec().build());
+
+        Map<String, SelectorData> storedSelectors = new ConcurrentHashMap<>();
+        ShenyuCacheRepository repo = mockSelectorStoreRepo(storedSelectors);
+        SharedIndexInformer<V1Ingress> ingressInformer = mock(SharedIndexInformer.class);
+        when(ingressInformer.getIndexer()).thenReturn(ingressCache);
+        SharedIndexInformer<V1Secret> secretInformer = mock(SharedIndexInformer.class);
+        when(secretInformer.getIndexer()).thenReturn(new Cache<>());
+        SharedIndexInformer<V1Service> serviceInformer = mock(SharedIndexInformer.class);
+        when(serviceInformer.getIndexer()).thenReturn(new Cache<>());
+
+        IngressParser parser = new IngressParser(serviceInformer, discovery, List.of());
+        IngressReconciler ingressReconciler = new IngressReconciler(
+                ingressInformer, secretInformer, repo, new ShenyuSniAsyncMapping(), parser, mock(ApiClient.class));
+        EndpointsReconciler endpointsReconciler = new EndpointsReconciler(
+                ingressInformer, serviceInformer, discovery, repo, mock(ApiClient.class));
+
+        try {
+            ingressReconciler.reconcile(new Request("fb-ns", "fb-ing"));
+            Assertions.assertTrue(storedSelectors.get("/api").getHandle().contains("10.0.9.1:8080"));
+
+            // Subsequent empty endpoint resync while api-svc still has 0 endpoints must retain defaultBackend fallback.
+            endpointsReconciler.reconcile(new Request("fb-ns", "api-svc"));
+            Assertions.assertTrue(storedSelectors.get("/api").getHandle().contains("10.0.9.1:8080"));
+
+            // When declared Service api-svc gains endpoints later, its selector refreshes away from defaultBackend.
+            sliceCache.add(slice("fb-ns", "api-1", "api-svc", "IPv4",
+                    List.of(new DiscoveryV1EndpointPort().port(8080).protocol("TCP")),
+                    List.of(endpoint("10.0.10.2", "uid-api", true, true, false))));
+            endpointsReconciler.reconcile(new Request("fb-ns", "api-svc"));
+            Assertions.assertTrue(storedSelectors.get("/api").getHandle().contains("10.0.10.2:8080"));
+            Assertions.assertFalse(storedSelectors.get("/api").getHandle().contains("10.0.9.1:8080"));
+        } finally {
+            IngressCache.getInstance().remove("fb-ns", "fb-ing");
+            IngressSelectorCache.getInstance().remove("fb-ns", "fb-ing", PluginEnum.DIVIDE.getName());
+            ServiceIngressCache.getInstance().removeSpecifiedIngressName("fb-ns", "api-svc", "fb-ns", "fb-ing");
+            ServiceIngressCache.getInstance().removeSpecifiedIngressName("fb-ns", "def-svc", "fb-ns", "fb-ing");
+        }
+    }
+
     private V1Service k8sService(final String namespace, final String name, final int port, final int targetPort) {
         return new V1ServiceBuilder()
                 .withNewMetadata().withNamespace(namespace).withName(name).endMetadata()

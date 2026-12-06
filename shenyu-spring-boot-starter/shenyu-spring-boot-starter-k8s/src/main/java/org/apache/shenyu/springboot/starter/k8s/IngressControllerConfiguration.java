@@ -69,6 +69,7 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.DependsOn;
 import org.springframework.core.env.Environment;
 import reactor.netty.tcp.TcpSslContextSpec;
 
@@ -143,12 +144,21 @@ public class IngressControllerConfiguration {
      * @return Ingress Controller
      */
     @Bean("ingress-controller")
+    @DependsOn("serviceEndpointDiscovery")
     public Controller ingressController(final SharedInformerFactory sharedInformerFactory, final IngressReconciler ingressReconciler,
                                         final ShenyuKubernetesControllerProperties properties) {
         DefaultControllerBuilder builder = ControllerBuilder.defaultBuilder(sharedInformerFactory);
         builder = builder.watch(q -> ControllerBuilder.controllerWatchBuilder(V1Ingress.class, q)
                                 .withResyncPeriod(properties.getResyncPeriod())
                                 .build());
+        SharedIndexInformer<?> discoveryInformer =
+                sharedInformerFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
+        if (Objects.isNull(discoveryInformer)) {
+            discoveryInformer = sharedInformerFactory.getExistingSharedIndexInformer(V1Endpoints.class);
+        }
+        if (Objects.nonNull(discoveryInformer)) {
+            builder.withReadyFunc(discoveryInformer::hasSynced);
+        }
         builder.withWorkerCount(properties.getWorkerCount());
         return builder.withReconciler(ingressReconciler).withName("ingressController").build();
     }

@@ -371,6 +371,51 @@ public final class EndpointSliceAggregatorTest {
                 service, IngressBackendPort.from(new V1ServiceBackendPort().number(8080)), "TCP").isEmpty());
     }
 
+    @Test
+    public void testNamedPortCollisionAndCrossPortFallbackGuard() {
+        V1Service service = new V1Service()
+                .metadata(new V1ObjectMeta().namespace(NS).name(SVC))
+                .spec(new V1ServiceSpec().ports(List.of(
+                        new V1ServicePort().name("api").port(80).targetPort(new IntOrString("http")).protocol("TCP"),
+                        new V1ServicePort().name("http").port(9090).targetPort(new IntOrString(9090)).protocol("TCP"))));
+        V1EndpointSlice metricsOnlySlice = slice("metrics-only", "IPv4",
+                List.of(port("http", 9090, "TCP")),
+                List.of(endpoint("10.0.0.1", "uid-1", null)));
+        ServiceEndpointSnapshot snapshot = EndpointSliceAggregator.aggregate(
+                NS, SVC, List.of(metricsOnlySlice), service, true);
+
+        // Named targetPort on ServicePort "api" must not match another ServicePort literally named "http".
+        assertTrue(snapshot.selectForPort(
+                service, IngressBackendPort.from(new V1ServiceBackendPort().number(80)), "TCP").isEmpty());
+
+        // Requested port matched Service.spec.ports ("api" -> 80) with no endpoints yet: must NOT cross-route to 9090.
+        assertTrue(snapshot.selectForIngressPort(
+                service, IngressBackendPort.from(new V1ServiceBackendPort().number(80)), "TCP").isEmpty());
+
+        // Requested port absent from Service.spec.ports (e.g. 9999): still falls back to first TCP endpoint port.
+        assertEquals(List.of("10.0.0.1:9090"), snapshot.selectForIngressPort(
+                        service, IngressBackendPort.from(new V1ServiceBackendPort().number(9999)), "TCP")
+                .stream().map(ResolvedEndpoint::authority).toList());
+    }
+
+    @Test
+    public void testPortlessEndpointSliceRetainedAndBoundToTargetPort() {
+        V1EndpointSlice portlessSlice = slice("portless-slice", "IPv4", List.of(),
+                List.of(endpoint("10.0.0.9", "uid-9", null)));
+        V1Service service = new V1Service()
+                .metadata(new V1ObjectMeta().namespace(NS).name(SVC))
+                .spec(new V1ServiceSpec().ports(List.of(
+                        new V1ServicePort().name("http").port(80).targetPort(new IntOrString(8080)).protocol("TCP"))));
+        ServiceEndpointSnapshot snapshot = EndpointSliceAggregator.aggregate(
+                NS, SVC, List.of(portlessSlice), service, true);
+
+        assertEquals(1, snapshot.endpoints().size());
+        assertEquals(0, snapshot.endpoints().get(0).port());
+        assertEquals(List.of("10.0.0.9:8080"), snapshot.selectRoutableForPort(
+                        service, IngressBackendPort.from(new V1ServiceBackendPort().number(80)), "TCP")
+                .stream().map(ResolvedEndpoint::authority).toList());
+    }
+
     private static V1EndpointSlice slice(final String name,
                                          final String addressType,
                                          final List<DiscoveryV1EndpointPort> ports,
