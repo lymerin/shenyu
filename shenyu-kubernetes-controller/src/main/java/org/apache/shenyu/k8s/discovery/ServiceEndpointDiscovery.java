@@ -340,7 +340,7 @@ public final class ServiceEndpointDiscovery {
     }
 
     private static boolean isSupportedAddressType(final String addressType) {
-        return Objects.isNull(addressType) || ADDRESS_TYPE_IPV4.equals(addressType) || ADDRESS_TYPE_IPV6.equals(addressType);
+        return ADDRESS_TYPE_IPV4.equals(addressType) || ADDRESS_TYPE_IPV6.equals(addressType);
     }
 
     private static String selectFamily(final List<V1EndpointSlice> slices, final String preferred, final String secondary) {
@@ -375,7 +375,7 @@ public final class ServiceEndpointDiscovery {
         }
         List<CoreV1EndpointPort> result = new ArrayList<>(ports.size());
         for (DiscoveryV1EndpointPort port : ports) {
-            if (Objects.nonNull(port) && Objects.nonNull(port.getPort()) && port.getPort() > 0 && isTcp(port.getProtocol())) {
+            if (Objects.nonNull(port) && Objects.nonNull(port.getPort()) && port.getPort() > 0 && isTcpProtocol(port.getProtocol())) {
                 result.add(new CoreV1EndpointPort()
                         .name(port.getName())
                         .port(port.getPort())
@@ -391,14 +391,20 @@ public final class ServiceEndpointDiscovery {
         }
         List<CoreV1EndpointPort> result = new ArrayList<>(ports.size());
         for (CoreV1EndpointPort port : ports) {
-            if (Objects.nonNull(port) && Objects.nonNull(port.getPort()) && port.getPort() > 0 && isTcp(port.getProtocol())) {
+            if (Objects.nonNull(port) && Objects.nonNull(port.getPort()) && port.getPort() > 0 && isTcpProtocol(port.getProtocol())) {
                 result.add(port);
             }
         }
         return result;
     }
 
-    private static boolean isTcp(final String protocol) {
+    /**
+     * Check whether an endpoint or Service port protocol is TCP (treating {@code null} as TCP).
+     *
+     * @param protocol Kubernetes port protocol, may be null
+     * @return {@code true} when {@code protocol} is null or {@code TCP} (case-insensitive)
+     */
+    public static boolean isTcpProtocol(final String protocol) {
         return Objects.isNull(protocol) || TCP_PROTOCOL.equalsIgnoreCase(protocol);
     }
 
@@ -467,7 +473,15 @@ public final class ServiceEndpointDiscovery {
         };
     }
 
-    private static int compareInstanceId(final String left, final String right) {
+    /**
+     * Compare optional Pod instance IDs, ordering non-null values before {@code null}
+     * and lexicographically otherwise.
+     *
+     * @param left first instance ID, may be null
+     * @param right second instance ID, may be null
+     * @return negative, zero, or positive comparison result
+     */
+    public static int compareInstanceId(final String left, final String right) {
         if (Objects.equals(left, right)) {
             return 0;
         }

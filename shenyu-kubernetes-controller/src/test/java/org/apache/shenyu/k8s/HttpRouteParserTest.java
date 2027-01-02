@@ -1043,7 +1043,7 @@ public final class HttpRouteParserTest {
                 upstreams.stream().filter(PublishedUpstream::isAdmitted).map(PublishedUpstream::url).toList());
         List<PublishedUpstream> excluded = upstreams.stream().filter(u -> !u.isAdmitted()).toList();
         Assertions.assertEquals(1, excluded.size());
-        Assertions.assertEquals(PublishedUpstream.of("10.0.0.1:8081", "http://", 0, null, false, true), excluded.get(0));
+        Assertions.assertEquals(PublishedUpstream.excluded("10.0.0.1:8081", "http://", null, false), excluded.get(0));
     }
 
     /** An endpoint that two slices of one Service list at the same time, as happens while slices are updated, is resolved once. */
@@ -1082,7 +1082,7 @@ public final class HttpRouteParserTest {
         Assertions.assertEquals("BackendNotFound", config.getUnresolvedReason());
         Assertions.assertEquals("[]", extractSelectors(config).get(0).getHandle());
         List<PublishedUpstream> upstreams = extractUpstreams(config);
-        Assertions.assertEquals(List.of(PublishedUpstream.of("10.0.0.1:8080", "http://", 0, null, false, true)),
+        Assertions.assertEquals(List.of(PublishedUpstream.excluded("10.0.0.1:8080", "http://", null, false)),
                 upstreams.stream().filter(u -> !u.isAdmitted()).toList());
         Assertions.assertEquals(List.of("127.0.0.1:1"),
                 upstreams.stream().filter(PublishedUpstream::isAdmitted).map(PublishedUpstream::url).toList());

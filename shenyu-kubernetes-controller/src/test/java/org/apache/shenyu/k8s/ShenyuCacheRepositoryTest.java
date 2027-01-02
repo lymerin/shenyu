@@ -762,8 +762,8 @@ public final class ShenyuCacheRepositoryTest {
     @Test
     public void testRepositoryMergesAdmittedOverExcludedForSameAddress() {
         TestHarness harness = newHarness();
-        PublishedUpstream admitted = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_NINE, "uid-ok", false, false);
-        PublishedUpstream notReady = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_TEN, "uid-nr", false, true);
+        PublishedUpstream admitted = PublishedUpstream.admitted(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_NINE, "uid-ok");
+        PublishedUpstream notReady = PublishedUpstream.excluded(UPSTREAM_A, HTTP_PROTOCOL, "uid-nr", false);
         SelectorData selectorData = selector(SELECTOR_ID, "[]", 1);
 
         harness.repository.saveOrUpdateSelectorData(selectorData, List.of(notReady, admitted));
@@ -781,8 +781,8 @@ public final class ShenyuCacheRepositoryTest {
     @Test
     public void testRepositoryMergesAllExcludedPreservingWinningRecord() {
         TestHarness harness = newHarness();
-        PublishedUpstream draining = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_TEN, "uid-a", true, false);
-        PublishedUpstream notReady = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_TEN, "uid-z", false, true);
+        PublishedUpstream draining = PublishedUpstream.excluded(UPSTREAM_A, HTTP_PROTOCOL, "uid-a", true);
+        PublishedUpstream notReady = PublishedUpstream.excluded(UPSTREAM_A, HTTP_PROTOCOL, "uid-z", false);
         SelectorData selectorData = selector(SELECTOR_ID, "[]", 1);
 
         harness.repository.saveOrUpdateSelectorData(selectorData, List.of(draining, notReady));
@@ -797,7 +797,7 @@ public final class ShenyuCacheRepositoryTest {
 
         // Same instanceId excluded with both draining and notReady -> draining wins.
         Mockito.clearInvocations(harness.discoverySubscriber, harness.pluginSubscriber);
-        PublishedUpstream sameUidNotReady = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, 0, "uid-a", false, true);
+        PublishedUpstream sameUidNotReady = PublishedUpstream.excluded(UPSTREAM_A, HTTP_PROTOCOL, "uid-a", false);
         harness.repository.saveOrUpdateSelectorData(selectorData, List.of(sameUidNotReady, draining));
         ArgumentCaptor<DiscoverySyncData> sameUidCaptor = ArgumentCaptor.forClass(DiscoverySyncData.class);
         Mockito.verify(harness.discoverySubscriber, Mockito.times(1)).onSubscribe(sameUidCaptor.capture());

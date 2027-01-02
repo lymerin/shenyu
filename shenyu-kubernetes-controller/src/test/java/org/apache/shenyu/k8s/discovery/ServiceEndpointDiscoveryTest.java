@@ -271,6 +271,18 @@ public final class ServiceEndpointDiscoveryTest {
         Assertions.assertNull(resolved.get(0).instanceId());
     }
 
+    @Test
+    public void testNullAddressTypeSliceIsSkipped() {
+        V1EndpointSlice nullType = slice("slice-null-type", null,
+                List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint(IP_A, true, false, "pod-a")), List.of());
+
+        List<ServiceEndpoint> resolved = discovery(List.of(nullType), null)
+                .resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
+
+        Assertions.assertTrue(resolved.isEmpty(), "Slice with null addressType must be skipped");
+    }
+
     private static ServiceEndpointDiscovery discovery(final List<V1EndpointSlice> slices, final V1Endpoints fallback) {
         Cache<V1EndpointSlice> sliceCache = new Cache<>();
         sliceCache.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,

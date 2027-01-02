@@ -319,6 +319,45 @@ public final class GatewayApiEndpointSliceTest {
         Assertions.assertEquals("BackendNotFound", config.getUnresolvedReason());
     }
 
+    @Test
+    public void testPortlessServiceRejectsMismatchedExplicitBackendPort() {
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
+        sliceCache.add(slice("primary-a", SVC_PRIMARY, PORT_8080, List.of(endpoint("10.0.0.1", true, false, "u1"))));
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(new V1Service().metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SVC_PRIMARY).uid("uid-p")));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(sliceCache, new Lister<>(new Cache<>())),
+                new Lister<>(serviceCache), new Lister<>(new Cache<>()));
+
+        ShenyuMemoryConfig config = parser.parse(routeWithBackend(SVC_PRIMARY, PORT_80, 1), List.of());
+
+        Assertions.assertFalse(config.isAllBackendsResolved());
+        Assertions.assertEquals("BackendNotFound", config.getUnresolvedReason());
+    }
+
+    @Test
+    public void testPortlessServiceResolvesPortlessSliceWithExplicitPort() {
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
+        V1EndpointSlice portlessSlice = new V1EndpointSlice()
+                .metadata(new V1ObjectMeta().namespace(NAMESPACE).name("primary-portless")
+                        .labels(Map.of(SERVICE_LABEL, SVC_PRIMARY)))
+                .addressType("IPv4")
+                .ports(List.of())
+                .endpoints(List.of(endpoint("10.0.0.1", true, false, "u1")));
+        sliceCache.add(portlessSlice);
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(new V1Service().metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SVC_PRIMARY).uid("uid-p")));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(sliceCache, new Lister<>(new Cache<>())),
+                new Lister<>(serviceCache), new Lister<>(new Cache<>()));
+
+        ShenyuMemoryConfig config = parser.parse(routeWithBackend(SVC_PRIMARY, PORT_80, 1), List.of());
+
+        Assertions.assertTrue(config.isAllBackendsResolved());
+        Assertions.assertEquals(List.of("10.0.0.1:80"),
+                config.getRouteConfigList().get(0).getUpstreams().stream().map(PublishedUpstream::url).toList());
+    }
+
     private void apply(final ShenyuCacheRepository repository, final ShenyuMemoryConfig config) {
         IngressConfiguration routeConfig = config.getRouteConfigList().get(0);
         SelectorData selector = routeConfig.getSelectorData();

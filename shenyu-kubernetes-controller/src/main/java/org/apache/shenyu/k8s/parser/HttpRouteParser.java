@@ -163,8 +163,6 @@ public class HttpRouteParser {
 
     private static final Set<Integer> REDIRECT_STATUS_CODES = Set.of(301, 302, 303, 307, 308);
 
-    private static final String TCP_PROTOCOL = "TCP";
-
     private static final String HTTP_PROTOCOL = "http://";
 
     private final ServiceEndpointDiscovery endpointDiscovery;
@@ -970,25 +968,20 @@ public class HttpRouteParser {
             int remainder = (int) (total % count);
             for (int i = 0; i < count; i++) {
                 ServiceEndpoint endpoint = backend.endpoints.get(i);
-                upstreams.add(PublishedUpstream.of(
+                upstreams.add(PublishedUpstream.admitted(
                         endpoint.toAuthority(),
                         HTTP_PROTOCOL,
                         perEndpointWeight + (i < remainder ? 1 : 0),
-                        endpoint.instanceId(),
-                        false,
-                        false));
+                        endpoint.instanceId()));
             }
         }
         for (ServiceEndpoint excluded : excludedEndpoints) {
             boolean draining = excluded.state() == EndpointState.DRAINING;
-            boolean notReady = excluded.state() == EndpointState.NOT_READY;
-            upstreams.add(PublishedUpstream.of(
+            upstreams.add(PublishedUpstream.excluded(
                     excluded.toAuthority(),
                     HTTP_PROTOCOL,
-                    0,
                     excluded.instanceId(),
-                    draining,
-                    notReady));
+                    draining));
         }
         return upstreams;
     }
@@ -1051,7 +1044,7 @@ public class HttpRouteParser {
         if (Objects.isNull(portBinder)) {
             return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight);
         }
-        // Branch 3: Service and port are valid; resolve endpoints (PR5/follow-up may change empty admitted handling independently).
+        // Branch 3: Service and port are valid; resolve endpoints and require at least one admitted endpoint.
         return resolveEndpointsForValidBackend(service, portBinder, weight, backendNamespace, serviceName);
     }
 
@@ -1145,10 +1138,6 @@ public class HttpRouteParser {
         return false;
     }
 
-    private static boolean isTcp(final String protocol) {
-        return Objects.isNull(protocol) || TCP_PROTOCOL.equalsIgnoreCase(protocol);
-    }
-
     /** The TCP Service port entry a backendRef port selects; required whenever the Service declares multiple ports. */
     private V1ServicePort selectServicePort(final List<V1ServicePort> servicePorts, final Long servicePort) {
         if (Objects.isNull(servicePort)) {
@@ -1156,10 +1145,10 @@ public class HttpRouteParser {
                 return null;
             }
             V1ServicePort only = servicePorts.get(0);
-            return Objects.nonNull(only) && isTcp(only.getProtocol()) ? only : null;
+            return Objects.nonNull(only) && ServiceEndpointDiscovery.isTcpProtocol(only.getProtocol()) ? only : null;
         }
         for (V1ServicePort port : servicePorts) {
-            if (Objects.nonNull(port) && isTcp(port.getProtocol())
+            if (Objects.nonNull(port) && ServiceEndpointDiscovery.isTcpProtocol(port.getProtocol())
                     && Objects.nonNull(port.getPort()) && port.getPort().longValue() == servicePort) {
                 return port;
             }

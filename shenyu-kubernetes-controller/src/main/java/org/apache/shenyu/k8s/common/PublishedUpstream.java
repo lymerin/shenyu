@@ -47,29 +47,48 @@ public record PublishedUpstream(String url, String protocol, int weight,
      * @return normalized {@link PublishedUpstream}
      */
     public static PublishedUpstream of(final String url, final String protocol, final int weight) {
-        return of(url, protocol, weight, null, false, false);
+        return admitted(url, protocol, weight, null);
     }
 
     /**
-     * Create a normalized upstream entry carrying optional lifecycle identity and admission flags.
+     * Create a normalized admitted upstream entry eligible to receive new traffic.
      *
      * @param url upstream address, may be null
      * @param protocol upstream protocol prefix, may be null
      * @param weight upstream load-balancing weight
      * @param instanceId optional Pod UID, blank values are normalized to {@code null}
-     * @param draining whether the endpoint is draining
-     * @param notReady whether the endpoint is not ready
-     * @return normalized {@link PublishedUpstream}
+     * @return normalized admitted {@link PublishedUpstream}
      */
-    public static PublishedUpstream of(final String url, final String protocol, final int weight,
-                                       final String instanceId, final boolean draining, final boolean notReady) {
+    public static PublishedUpstream admitted(final String url, final String protocol, final int weight,
+                                             final String instanceId) {
         return new PublishedUpstream(
                 Objects.requireNonNullElse(url, ""),
                 Objects.requireNonNullElse(protocol, ""),
                 weight,
                 StringUtils.trimToNull(instanceId),
+                false,
+                false);
+    }
+
+    /**
+     * Create a normalized excluded upstream entry with weight {@code 0} and mutually exclusive
+     * {@code draining}/{@code notReady} flags.
+     *
+     * @param url upstream address, may be null
+     * @param protocol upstream protocol prefix, may be null
+     * @param instanceId optional Pod UID, blank values are normalized to {@code null}
+     * @param draining {@code true} for draining, {@code false} for not-ready
+     * @return normalized excluded {@link PublishedUpstream}
+     */
+    public static PublishedUpstream excluded(final String url, final String protocol,
+                                             final String instanceId, final boolean draining) {
+        return new PublishedUpstream(
+                Objects.requireNonNullElse(url, ""),
+                Objects.requireNonNullElse(protocol, ""),
+                0,
+                StringUtils.trimToNull(instanceId),
                 draining,
-                notReady);
+                !draining);
     }
 
     /**

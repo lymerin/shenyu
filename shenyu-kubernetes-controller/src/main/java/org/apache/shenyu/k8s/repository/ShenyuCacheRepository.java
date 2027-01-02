@@ -28,6 +28,7 @@ import org.apache.shenyu.common.dto.convert.selector.DivideUpstream;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.k8s.common.PublishedUpstream;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.loadbalancer.cache.UpstreamCacheManager;
 import org.apache.shenyu.loadbalancer.entity.Upstream;
 import org.apache.shenyu.plugin.base.cache.BaseDataCache;
@@ -350,9 +351,9 @@ public class ShenyuCacheRepository {
             if (Objects.isNull(upstream)) {
                 continue;
             }
-            PublishedUpstream normalized = PublishedUpstream.of(
-                    upstream.url(), upstream.protocol(), upstream.weight(),
-                    upstream.instanceId(), upstream.draining(), upstream.notReady());
+            PublishedUpstream normalized = upstream.isAdmitted()
+                    ? PublishedUpstream.admitted(upstream.url(), upstream.protocol(), upstream.weight(), upstream.instanceId())
+                    : PublishedUpstream.excluded(upstream.url(), upstream.protocol(), upstream.instanceId(), upstream.draining());
             grouped.computeIfAbsent(new UpstreamKey(normalized.protocol(), normalized.url()), key -> new ArrayList<>())
                     .add(normalized);
         }
@@ -380,7 +381,7 @@ public class ShenyuCacheRepository {
         }
         if (hasAdmitted) {
             int weight = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, admittedWeight));
-            return PublishedUpstream.of(key.url(), key.protocol(), weight, admittedInstanceId, false, false);
+            return PublishedUpstream.admitted(key.url(), key.protocol(), weight, admittedInstanceId);
         }
         return mergeExcludedGroup(key, entries);
     }
@@ -394,8 +395,8 @@ public class ShenyuCacheRepository {
         PublishedUpstream winner = null;
         for (Map.Entry<String, Boolean> entry : drainingByInstance.entrySet()) {
             boolean draining = entry.getValue();
-            PublishedUpstream candidate = PublishedUpstream.of(key.url(), key.protocol(), 0,
-                    entry.getKey(), draining, !draining);
+            PublishedUpstream candidate = PublishedUpstream.excluded(key.url(), key.protocol(),
+                    entry.getKey(), draining);
             if (Objects.isNull(winner) || isPreferredExcluded(candidate, winner)) {
                 winner = candidate;
             }
@@ -408,7 +409,7 @@ public class ShenyuCacheRepository {
             // Prefer notReady over draining to preserve circuit-breaker state for pods expected to recover.
             return !candidate.draining();
         }
-        return compareInstanceId(candidate.instanceId(), current.instanceId()) < 0;
+        return ServiceEndpointDiscovery.compareInstanceId(candidate.instanceId(), current.instanceId()) < 0;
     }
 
     private static String minNonNull(final String current, final String candidate) {
@@ -419,19 +420,6 @@ public class ShenyuCacheRepository {
             return candidate;
         }
         return current;
-    }
-
-    private static int compareInstanceId(final String left, final String right) {
-        if (Objects.equals(left, right)) {
-            return 0;
-        }
-        if (Objects.isNull(left)) {
-            return 1;
-        }
-        if (Objects.isNull(right)) {
-            return -1;
-        }
-        return left.compareTo(right);
     }
 
     private void publishDiscoveryUpstreams(final SelectorData selectorData, final List<PublishedUpstream> snapshot) {
