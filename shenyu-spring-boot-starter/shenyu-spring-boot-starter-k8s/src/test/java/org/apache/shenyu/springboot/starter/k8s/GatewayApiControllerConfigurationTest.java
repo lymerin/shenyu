@@ -37,6 +37,7 @@ import org.apache.shenyu.common.dto.PluginData;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.k8s.cache.K8sCacheReadiness;
 import org.apache.shenyu.k8s.common.GatewayApiOptions;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.k8s.reconciler.GatewayReconciler;
 import org.apache.shenyu.k8s.reconciler.HttpRouteEndpointSliceHandler;
@@ -65,6 +66,7 @@ import java.util.stream.Collectors;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.verify;
@@ -175,6 +177,36 @@ public final class GatewayApiControllerConfigurationTest {
         DependsOn dependsOn = managerMethod.getAnnotation(DependsOn.class);
         Assertions.assertNotNull(dependsOn);
         Assertions.assertTrue(Arrays.asList(dependsOn.value()).contains("httpRouteEndpointSliceHandler"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testServiceEndpointDiscoveryRegistersIndexBeforeManagerStartup() throws Exception {
+        doAnswer(invocation -> {
+            endpointSliceInformer.getIndexer().addIndexers(invocation.getArgument(0));
+            return null;
+        }).when(endpointSliceInformer).addIndexers(any());
+
+        ServiceEndpointDiscovery discovery = configuration.serviceEndpointDiscovery(httpRouteFactory);
+
+        Assertions.assertNotNull(discovery);
+        Assertions.assertTrue(endpointSliceInformer.getIndexer().getIndexers()
+                .containsKey(ServiceEndpointDiscovery.SERVICE_NAME_INDEX));
+        Method managerMethod = GatewayApiControllerConfiguration.class.getMethod("httpRouteControllerManager",
+                SharedInformerFactory.class, Controller.class);
+        DependsOn dependsOn = managerMethod.getAnnotation(DependsOn.class);
+        Assertions.assertNotNull(dependsOn);
+        Assertions.assertTrue(Arrays.asList(dependsOn.value()).contains("serviceEndpointDiscovery"));
+    }
+
+    @Test
+    public void testHttpRouteParserUsesServiceEndpointDiscoveryBean() {
+        ServiceEndpointDiscovery discovery = mock(ServiceEndpointDiscovery.class);
+        try (MockedConstruction<HttpRouteParser> parsers = mockConstruction(HttpRouteParser.class, (parser, context) ->
+                Assertions.assertSame(discovery, context.arguments().get(0)))) {
+            HttpRouteParser parser = configuration.httpRouteParser(discovery, httpRouteFactory, referenceGrantFactory);
+            Assertions.assertSame(parsers.constructed().get(0), parser);
+        }
     }
 
     @Test

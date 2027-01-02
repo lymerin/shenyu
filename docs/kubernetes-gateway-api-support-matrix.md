@@ -159,7 +159,7 @@ where they exist, because that is what decides whether a gap can block core conf
 | `spec.rules[].backendRefs[].port` | Required when the Service has more than one port; omitted with a single-port Service is resolved from it. |
 | `spec.rules[].backendRefs[].weight` | Honoured, default `1`, `0` removes the backend from rotation. Weights are spread proportionally across endpoints, so replica count does not distort the split. |
 | `spec.rules[].backendRefs[].namespace` | Requires a `ReferenceGrant`, otherwise `ResolvedRefs=False`, `RefNotPermitted` — the correct reason for this condition. |
-| Backend resolution | Ready addresses from `EndpointSlice` objects selected by the `kubernetes.io/service-name` label; a slice endpoint is ready unless its `conditions.ready` is `false`. `IPv4` and `IPv6` slices are resolved (IPv6 upstream URLs are bracketed); slices with another `addressType` (for example `FQDN`) are skipped. Numeric and named `targetPort` are resolved via the Service spec and the slice ports. When no slice exists for the Service, the deprecated `Endpoints` object is used as a fallback. No ready address → `ResolvedRefs=False`, `BackendNotFound`. See §7.5. |
+| Backend resolution | Requires the referenced `Service` to exist. Reads `EndpointSlice` objects indexed by `namespace/serviceName` (`kubernetes.io/service-name` label), ignoring stale `v1/Service` owner UIDs when both Service and owner UIDs are present. Selects a single address family per Service (`spec.ipFamilies[0]` if a slice exists for it, otherwise the other family; `IPv4` then `IPv6` when `ipFamilies` is omitted) and skips other `addressType` values (for example `FQDN`). Binds each slice (or `Endpoints` subset) independently by TCP protocol and Service port name (for both numeric and named `targetPort`); portless slices are skipped when the Service declares ports, while portless Services keep single-port / `backendRef.port` resolution. Admission depends solely on `conditions.ready` (`false` excludes); excluded endpoints are published at weight `0` with Pod UID `instanceId` (`draining` when `terminating=true`, otherwise `notReady`) so breaker state survives transient unreadiness without diluting admitted weights. Falls back to legacy `Endpoints` (TCP ports only) only when no slice carries the Service label and the Service exists. No admitted address → `ResolvedRefs=False`, `BackendNotFound`. See §7.5. |
 | `spec.rules[].filters` | Rule-level `RequestHeaderModifier` (`set`/`add`/`remove` → request plugin, applied by the HTTP client after route selection) and `RequestRedirect` (`scheme`/`hostname`/`port`/`statusCode`/`path` → redirect plugin, static `Location`; see the §7.3 spec deviation for query/suffix loss) are translated; see §7.3 for the mapping and limits. Any other filter type, or a malformed filter, rejects the route with `Accepted=False`, `UnsupportedValue` and no partial application. |
 | `spec.rules[].backendRefs[].filters` | **Rejected** when non-empty: the route's whole config is removed and `Accepted=False`, `UnsupportedValue`. An empty array is accepted. See §5.1 and §7.11. |
 | `spec.rules[].retry` | **Rejected**: the route's whole config is removed and `Accepted=False`, `UnsupportedValue`. The data plane always uses 3 retries. API level: Extended. |
@@ -226,7 +226,7 @@ Unsupported input falls into three classes. The classification is deliberate and
 | Unsupported or malformed route-level `filters` (for example `URLRewrite`, `RequestMirror`, `ResponseHeaderModifier`, a `RequestRedirect` with `backendRefs` or without a `hostname`) | Route config removed entirely, `Accepted=False` / `UnsupportedValue`. Supported `RequestHeaderModifier` and `RequestRedirect` filters are translated per §7.3. |
 | `rules[].retry`, `rules[].sessionPersistence`, non-empty `rules[].backendRefs[].filters` | The rule is rejected instead of silently ignored; the route config is removed entirely and `Accepted=False` / `UnsupportedValue` with the offending field in the message. |
 | Invalid `RegularExpression` in `path`, `headers` or `queryParams` | The rule is rejected; the route config is removed entirely and `Accepted=False` / `UnsupportedValue` with the match index and field in the message (§7.12). |
-| Non-Service `backendRef`, missing Service/Endpoints/EndpointSlice, denied cross-namespace reference | Only that backend is dropped; its declared weight becomes a fail-target (`127.0.0.1:1`, connection refused) so the invalid share fails instead of silently re-flowing onto healthy backends. `ResolvedRefs=False` with `InvalidKind` / `BackendNotFound` / `RefNotPermitted`. |
+| Non-Service `backendRef`, missing Service/port/admitted endpoints, denied cross-namespace reference | Only that backend is dropped; its declared weight becomes a fail-target (`127.0.0.1:1`, connection refused) so the invalid share fails instead of silently re-flowing onto healthy backends. Excluded (`draining`/`notReady`) endpoints from a valid Service are still emitted at weight `0` to preserve breaker identity. `ResolvedRefs=False` with `InvalidKind` / `BackendNotFound` / `RefNotPermitted`. |
 | Namespace selector mismatch, missing Namespace or malformed selector; disallowed route kind | Route not attached to that listener, `Accepted=False` with `NotAllowedByListeners` if no other listener accepts. |
 | Listener with unsupported protocol or port, unmatched `sectionName`/port | Route not attached, `Accepted=False` with `UnsupportedProtocol` / `PortUnavailable` / `UnsupportedValue`. |
 
@@ -405,18 +405,38 @@ for denied backend references in `ResolvedRefs`. No official conformance result 
 
 ### 7.5 Backend resolution uses `EndpointSlice` *(resolved)*
 
-`HttpRouteParser` reads `discovery.k8s.io/v1` `EndpointSlice` objects selected by the
-`kubernetes.io/service-name` label, matching the slice port name or number through the Service
-spec's `targetPort`. `IPv4` and `IPv6` slices are resolved; IPv6 endpoint addresses are bracketed
-in the upstream `host:port` authority, and slices with any other `addressType` (for example
-`FQDN`) are skipped and leave the backend unresolved (`BackendNotFound`). This covers Services
-whose endpoints exist only as manually created EndpointSlices (the shape used by
-`HTTPRouteServiceTypes`) and removes the reliance on the deprecated `Endpoints` API for Gateway
-API routing.
+`HttpRouteParser` delegates backend resolution to the shared `ServiceEndpointDiscovery` over
+`discovery.k8s.io/v1` `EndpointSlice` objects indexed by `namespace/serviceName` (from the
+`kubernetes.io/service-name` label), requiring the referenced `V1Service` to exist. Slices whose
+`v1/Service` owner reference UIDs are all non-blank and do not match the current Service's non-blank
+UID are ignored (ownerless, `Endpoints`-owned, and blank-UID slices are kept).
 
-The Endpoints informer stays as a fallback: when no EndpointSlice exists for a Service, the
-controller still resolves the legacy `Endpoints` object, so existing clusters and Ingress
-workloads keep working. Ingress parsers (Divide/Dubbo/SOFA/gRPC/WebSocket) remain on `Endpoints`
+Address-family selection keeps a single family per Service: `spec.ipFamilies[0]` is used when any
+slice exists for that family, otherwise the other of `IPv4`/`IPv6` (defaulting to `IPv4` then
+`IPv6` when `ipFamilies` is omitted). IPv6 addresses are bracketed in the upstream `host:port`
+authority, and slices with any other `addressType` (for example `FQDN`) are skipped. Port binding
+runs independently per slice/subset by TCP protocol and Service port name for both numeric and
+named `targetPort`; portless slices are skipped when the Service declares ports, while portless
+Services retain single-TCP-port / `backendRef.port` matching. Duplicate endpoints are converged
+deterministically per `(address, port)` (same UID: `terminating=true` wins, then `ready=false` when
+both terminate, else `ready=true`; distinct UIDs: `ADMITTED` > `NOT_READY` > `DRAINING`, then
+non-null and lexicographically smallest `instanceId`).
+
+Admission depends solely on `conditions.ready` (`null` treated as ready). `ready=false` with
+`terminating=true` maps to `draining`; all other `ready=false` entries (and legacy
+`Endpoints.notReadyAddresses`) map to `notReady`. Excluded endpoints are published at weight `0`
+with Pod UID `instanceId` (when `targetRef.kind` is `Pod`) so breaker state survives transient
+unreadiness without diluting admitted backend weights. Unlike kube-proxy, when no ready endpoint
+exists ShenYu does not fall back to serving terminating endpoints; it reports
+`ResolvedRefs=False` / `BackendNotFound` (moving valid-Service zero-ready handling to
+`ResolvedRefs=True` and HTTP 503 is tracked separately).
+
+The `Endpoints` informer stays as a fallback: only when no `EndpointSlice` carries the Service
+label and the `V1Service` exists does `ServiceEndpointDiscovery` read legacy `Endpoints` (filtering
+ports to TCP only, treating missing `protocol` as TCP). Manually constructed dual-stack `Endpoints`
+keep using all addresses, and brief fallback windows remain during Service recreation (after old
+slices are deleted and before new slices appear) or after manual deletion of a controller-managed
+slice before regeneration. Ingress parsers (Divide/Dubbo/SOFA/gRPC/WebSocket) remain on `Endpoints`
 in this change; migrating them is a separate follow-up. EndpointSlice add/update/delete events
 re-queue routes through the same `backendService` index as Endpoints and Service events.
 

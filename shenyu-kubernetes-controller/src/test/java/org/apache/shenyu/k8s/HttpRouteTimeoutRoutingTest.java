@@ -20,18 +20,21 @@ package org.apache.shenyu.k8s;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.kubernetes.client.informer.cache.Cache;
-import io.kubernetes.client.informer.cache.Indexer;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.models.V1EndpointAddress;
+import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1EndpointSubsetBuilder;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1EndpointsBuilder;
+import io.kubernetes.client.openapi.models.V1ObjectMeta;
+import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
 import io.netty.buffer.Unpooled;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -42,6 +45,7 @@ import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.common.dto.convert.rule.impl.DivideRuleHandle;
 import org.apache.shenyu.common.utils.GsonUtils;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.loadbalancer.cache.UpstreamCacheManager;
 import org.apache.shenyu.loadbalancer.entity.Upstream;
@@ -60,8 +64,6 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-
-import static org.mockito.Mockito.mock;
 import org.springframework.http.client.reactive.ReactorClientHttpConnector;
 import org.springframework.http.server.reactive.ReactorHttpHandlerAdapter;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -334,7 +336,14 @@ public final class HttpRouteTimeoutRoutingTest {
         Cache<V1Endpoints> endpoints = new Cache<>();
         endpoints.add(new V1EndpointsBuilder().withNewMetadata().withName("service").withNamespace("ns").endMetadata()
                 .withSubsets(new V1EndpointSubsetBuilder().withAddresses(new V1EndpointAddress().ip("127.0.0.1")).build()).build());
-        HttpRouteParser parser = new HttpRouteParser(new Lister<>(endpoints), new Lister<>(mock(Indexer.class)), new Lister<>(new Cache<>()), new Lister<>(new Cache<>()));
+        Cache<V1EndpointSlice> slices = new Cache<>();
+        slices.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,
+                ServiceEndpointDiscovery::indexEndpointSliceByService));
+        Cache<V1Service> services = new Cache<>();
+        services.add(new V1Service().metadata(new V1ObjectMeta().namespace("ns").name("service")));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(slices, new Lister<>(endpoints)),
+                new Lister<>(services), new Lister<>(new Cache<>()));
         rule.setHandle(parser.parse(new DynamicKubernetesObject(route), List.of()).getRouteConfigList().get(0).getRuleDataList().get(0).getHandle());
         handler.handlerRule(rule);
     }

@@ -23,18 +23,22 @@ import io.kubernetes.client.common.KubernetesObject;
 import io.kubernetes.client.extended.controller.reconciler.Request;
 import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
 import io.kubernetes.client.informer.SharedIndexInformer;
+import io.kubernetes.client.informer.cache.Cache;
 import io.kubernetes.client.informer.cache.Indexer;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiClient;
 import io.kubernetes.client.openapi.models.V1EndpointAddress;
+import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1EndpointSubset;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1Namespace;
 import io.kubernetes.client.openapi.models.V1ObjectMeta;
+import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.k8s.cache.GatewayRouteCache;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.k8s.reconciler.HTTPRouteReconciler;
 import org.apache.shenyu.k8s.repository.ShenyuCacheRepository;
@@ -228,7 +232,14 @@ public final class HTTPRouteNamespaceRevocationTest {
             V1Endpoints endpoints = new V1Endpoints().metadata(new V1ObjectMeta().namespace("routes").name("service"))
                     .subsets(List.of(new V1EndpointSubset().addresses(List.of(new V1EndpointAddress().ip("127.0.0.1")))));
             when(endpointsIndexer.getByKey("routes/service")).thenReturn(endpoints);
-            HttpRouteParser parser = new HttpRouteParser(new Lister<>(endpointsIndexer), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+            Cache<V1EndpointSlice> sliceCache = new Cache<>();
+            sliceCache.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,
+                    ServiceEndpointDiscovery::indexEndpointSliceByService));
+            Cache<V1Service> serviceCache = new Cache<>();
+            serviceCache.add(new V1Service().metadata(new V1ObjectMeta().namespace("routes").name("service")));
+            HttpRouteParser parser = new HttpRouteParser(
+                    new ServiceEndpointDiscovery(sliceCache, new Lister<>(endpointsIndexer)),
+                    new Lister<>(serviceCache), new Lister<>(mock(Indexer.class)));
             ApiClient client = mock(ApiClient.class);
             when(client.getAuthentications()).thenReturn(Map.of());
             when(client.buildCall(any(), any(), any(), any(), patches.capture(), any(), any(), any(), any(), any()))

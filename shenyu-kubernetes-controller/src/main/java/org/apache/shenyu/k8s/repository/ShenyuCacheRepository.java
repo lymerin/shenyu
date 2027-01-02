@@ -42,6 +42,8 @@ import org.slf4j.LoggerFactory;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -73,6 +75,14 @@ public class ShenyuCacheRepository {
     private static final String PROP_WARMUP = "warmup";
 
     private static final String PROP_UPSTREAM_HOST = "upstreamHost";
+
+    private static final String PROP_INSTANCE_ID = "instanceId";
+
+    private static final String PROP_DRAINING = "draining";
+
+    private static final String PROP_NOT_READY = "notReady";
+
+    private static final String TRUE_VALUE = "true";
 
     private static final String DEFAULT_WARMUP = "0";
 
@@ -335,24 +345,93 @@ public class ShenyuCacheRepository {
         if (CollectionUtils.isEmpty(upstreams)) {
             return Collections.emptyList();
         }
-        Map<UpstreamKey, Long> mergedWeights = new TreeMap<>();
+        Map<UpstreamKey, List<PublishedUpstream>> grouped = new TreeMap<>();
         for (PublishedUpstream upstream : upstreams) {
             if (Objects.isNull(upstream)) {
                 continue;
             }
-            PublishedUpstream normalized = PublishedUpstream.of(upstream.url(), upstream.protocol(), upstream.weight());
-            mergedWeights.merge(new UpstreamKey(normalized.protocol(), normalized.url()), (long) normalized.weight(), Long::sum);
+            PublishedUpstream normalized = PublishedUpstream.of(
+                    upstream.url(), upstream.protocol(), upstream.weight(),
+                    upstream.instanceId(), upstream.draining(), upstream.notReady());
+            grouped.computeIfAbsent(new UpstreamKey(normalized.protocol(), normalized.url()), key -> new ArrayList<>())
+                    .add(normalized);
         }
-        if (mergedWeights.isEmpty()) {
+        if (grouped.isEmpty()) {
             return Collections.emptyList();
         }
-        List<PublishedUpstream> normalized = new ArrayList<>(mergedWeights.size());
-        for (Map.Entry<UpstreamKey, Long> entry : mergedWeights.entrySet()) {
-            UpstreamKey key = entry.getKey();
-            int weight = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, entry.getValue()));
-            normalized.add(PublishedUpstream.of(key.url(), key.protocol(), weight));
+        List<PublishedUpstream> normalized = new ArrayList<>(grouped.size());
+        for (Map.Entry<UpstreamKey, List<PublishedUpstream>> entry : grouped.entrySet()) {
+            normalized.add(mergeUpstreamGroup(entry.getKey(), entry.getValue()));
         }
         return Collections.unmodifiableList(normalized);
+    }
+
+    private static PublishedUpstream mergeUpstreamGroup(final UpstreamKey key, final List<PublishedUpstream> entries) {
+        long admittedWeight = 0L;
+        boolean hasAdmitted = false;
+        String admittedInstanceId = null;
+        for (PublishedUpstream entry : entries) {
+            if (!entry.isAdmitted()) {
+                continue;
+            }
+            hasAdmitted = true;
+            admittedWeight += entry.weight();
+            admittedInstanceId = minNonNull(admittedInstanceId, entry.instanceId());
+        }
+        if (hasAdmitted) {
+            int weight = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, admittedWeight));
+            return PublishedUpstream.of(key.url(), key.protocol(), weight, admittedInstanceId, false, false);
+        }
+        return mergeExcludedGroup(key, entries);
+    }
+
+    private static PublishedUpstream mergeExcludedGroup(final UpstreamKey key, final List<PublishedUpstream> entries) {
+        // Collapse same-instance exclusions first (draining wins), then pick one whole winning record.
+        Map<String, Boolean> drainingByInstance = new HashMap<>();
+        for (PublishedUpstream entry : entries) {
+            drainingByInstance.merge(entry.instanceId(), entry.draining(), Boolean::logicalOr);
+        }
+        PublishedUpstream winner = null;
+        for (Map.Entry<String, Boolean> entry : drainingByInstance.entrySet()) {
+            boolean draining = entry.getValue();
+            PublishedUpstream candidate = PublishedUpstream.of(key.url(), key.protocol(), 0,
+                    entry.getKey(), draining, !draining);
+            if (Objects.isNull(winner) || isPreferredExcluded(candidate, winner)) {
+                winner = candidate;
+            }
+        }
+        return winner;
+    }
+
+    private static boolean isPreferredExcluded(final PublishedUpstream candidate, final PublishedUpstream current) {
+        if (candidate.draining() != current.draining()) {
+            // Prefer notReady over draining to preserve circuit-breaker state for pods expected to recover.
+            return !candidate.draining();
+        }
+        return compareInstanceId(candidate.instanceId(), current.instanceId()) < 0;
+    }
+
+    private static String minNonNull(final String current, final String candidate) {
+        if (Objects.isNull(candidate)) {
+            return current;
+        }
+        if (Objects.isNull(current) || candidate.compareTo(current) < 0) {
+            return candidate;
+        }
+        return current;
+    }
+
+    private static int compareInstanceId(final String left, final String right) {
+        if (Objects.equals(left, right)) {
+            return 0;
+        }
+        if (Objects.isNull(left)) {
+            return 1;
+        }
+        if (Objects.isNull(right)) {
+            return -1;
+        }
+        return left.compareTo(right);
     }
 
     private void publishDiscoveryUpstreams(final SelectorData selectorData, final List<PublishedUpstream> snapshot) {
@@ -370,11 +449,30 @@ public class ShenyuCacheRepository {
             upstreamData.setProtocol(upstream.protocol());
             upstreamData.setWeight(upstream.weight());
             upstreamData.setStatus(ONLINE_STATUS);
-            upstreamData.setProps(DEFAULT_UPSTREAM_PROPS);
+            upstreamData.setProps(buildUpstreamProps(upstream));
             upstreamData.setDateCreated(now);
             upstreamData.setDateUpdated(now);
             return upstreamData;
         }).collect(Collectors.toList());
+    }
+
+    private static String buildUpstreamProps(final PublishedUpstream upstream) {
+        if (Objects.isNull(upstream.instanceId()) && !upstream.draining() && !upstream.notReady()) {
+            return DEFAULT_UPSTREAM_PROPS;
+        }
+        Map<String, String> properties = new LinkedHashMap<>();
+        properties.put(PROP_WARMUP, DEFAULT_WARMUP);
+        properties.put(PROP_UPSTREAM_HOST, "");
+        if (Objects.nonNull(upstream.instanceId())) {
+            properties.put(PROP_INSTANCE_ID, upstream.instanceId());
+        }
+        if (upstream.draining()) {
+            properties.put(PROP_DRAINING, TRUE_VALUE);
+        }
+        if (upstream.notReady()) {
+            properties.put(PROP_NOT_READY, TRUE_VALUE);
+        }
+        return GsonUtils.getInstance().toJson(properties);
     }
 
     private static DiscoverySyncData buildDiscoverySyncData(final SelectorData selectorData,

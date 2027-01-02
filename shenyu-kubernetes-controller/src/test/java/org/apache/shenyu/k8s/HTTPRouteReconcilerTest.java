@@ -25,16 +25,19 @@ import io.kubernetes.client.extended.controller.reconciler.Request;
 import io.kubernetes.client.extended.controller.reconciler.Result;
 import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
 import io.kubernetes.client.informer.SharedIndexInformer;
+import io.kubernetes.client.informer.cache.Cache;
 import io.kubernetes.client.informer.cache.Indexer;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.ApiClient;
 import io.kubernetes.client.openapi.ApiException;
 import io.kubernetes.client.openapi.models.V1EndpointAddress;
+import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1EndpointSubsetBuilder;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1EndpointsBuilder;
 import io.kubernetes.client.openapi.models.V1Namespace;
 import io.kubernetes.client.openapi.models.V1ObjectMeta;
+import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
 import org.apache.shenyu.common.dto.SelectorData;
 import org.apache.shenyu.k8s.cache.GatewayRouteCache;
@@ -42,6 +45,7 @@ import org.apache.shenyu.k8s.common.GatewayApiOptions;
 import org.apache.shenyu.k8s.common.IngressConfiguration;
 import org.apache.shenyu.k8s.common.PublishedUpstream;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.k8s.reconciler.HTTPRouteReconciler;
 import org.apache.shenyu.k8s.repository.ShenyuCacheRepository;
@@ -84,7 +88,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -122,8 +126,7 @@ public final class HTTPRouteReconcilerTest {
                 .withSubsets(new V1EndpointSubsetBuilder().withAddresses(new V1EndpointAddress().ip("127.0.0.1")).build())
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(new Lister<>(endpointsIndexer),
-                new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(new Lister<>(endpointsIndexer), "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -173,7 +176,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -238,7 +241,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -278,8 +281,7 @@ public final class HTTPRouteReconcilerTest {
                 .withSubsets(new V1EndpointSubsetBuilder().withAddresses(new V1EndpointAddress().ip("127.0.0.1")).build())
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
-        HttpRouteParser httpRouteParser = new HttpRouteParser(new Lister<>(endpointsIndexer),
-                new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        HttpRouteParser httpRouteParser = parserFor(new Lister<>(endpointsIndexer), "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -314,7 +316,7 @@ public final class HTTPRouteReconcilerTest {
     public void testReconcileHTTPRouteDeletion() {
         Indexer<V1Endpoints> endpointsIndexer = mock(Indexer.class);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         // httpRoute not found in indexer → treated as deletion
         final SharedIndexInformer<DynamicKubernetesObject> httpRouteInformer = mock(SharedIndexInformer.class);
@@ -347,7 +349,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -391,7 +393,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("route-ns/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "route-ns/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -425,7 +427,7 @@ public final class HTTPRouteReconcilerTest {
     public void testSelectorAllowedRoutesWithoutSelectorFailsClosed() throws Exception {
         Indexer<V1Endpoints> endpointsIndexer = mock(Indexer.class);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
         final SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         final Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
         DynamicKubernetesObject gateway = buildGateway("mockedNamespace", "shenyu-gateway", "shenyu");
@@ -485,7 +487,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -564,7 +566,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -750,8 +752,7 @@ public final class HTTPRouteReconcilerTest {
                 .withNewMetadata().withNamespace("mockedNamespace").withName("svc-b").endMetadata()
                 .withSubsets(new V1EndpointSubsetBuilder().withAddresses(new V1EndpointAddress().ip("10.0.0.2")).build())
                 .build());
-        HttpRouteParser parser = new HttpRouteParser(new Lister<>(endpointsIndexer),
-                new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        HttpRouteParser parser = parserFor(new Lister<>(endpointsIndexer), "mockedNamespace/svc-a", "mockedNamespace/svc-b");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -800,6 +801,20 @@ public final class HTTPRouteReconcilerTest {
         return informer;
     }
 
+    private HttpRouteParser parserFor(final Lister<V1Endpoints> endpointsLister, final String... serviceKeys) {
+        Cache<V1EndpointSlice> sliceCache = new Cache<>();
+        sliceCache.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,
+                ServiceEndpointDiscovery::indexEndpointSliceByService));
+        Cache<V1Service> serviceCache = new Cache<>();
+        for (String key : serviceKeys) {
+            int slash = key.indexOf('/');
+            serviceCache.add(new V1Service().metadata(
+                    new V1ObjectMeta().namespace(key.substring(0, slash)).name(key.substring(slash + 1))));
+        }
+        return new HttpRouteParser(new ServiceEndpointDiscovery(sliceCache, endpointsLister),
+                new Lister<>(serviceCache), new Lister<>(mock(Indexer.class)));
+    }
+
     private ApiClient mockApiClientWithStatusPatch() throws ApiException {
         ApiClient apiClient = mock(ApiClient.class);
         when(apiClient.getAuthentications()).thenReturn(Map.of());
@@ -818,7 +833,7 @@ public final class HTTPRouteReconcilerTest {
     public void testReconcileUnboundHTTPRouteCleansUpPreviouslyAppliedConfig() throws Exception {
         Indexer<V1Endpoints> endpointsIndexer = mock(Indexer.class);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        final HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister, new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        final HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);
@@ -904,8 +919,7 @@ public final class HTTPRouteReconcilerTest {
                 .build();
         when(endpointsIndexer.getByKey("mockedNamespace/testService")).thenReturn(mockedEndpoints);
         Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsIndexer);
-        HttpRouteParser httpRouteParser = new HttpRouteParser(endpointsLister,
-                new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)), new Lister<>(mock(Indexer.class)));
+        HttpRouteParser httpRouteParser = parserFor(endpointsLister, "mockedNamespace/testService");
 
         SharedIndexInformer<DynamicKubernetesObject> gatewayInformer = mock(SharedIndexInformer.class);
         Indexer<DynamicKubernetesObject> gatewayIndexer = mock(Indexer.class);

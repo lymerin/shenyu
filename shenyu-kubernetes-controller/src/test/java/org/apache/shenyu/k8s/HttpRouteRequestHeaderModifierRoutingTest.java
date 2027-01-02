@@ -20,6 +20,7 @@ package org.apache.shenyu.k8s;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import io.kubernetes.client.informer.cache.Cache;
 import io.kubernetes.client.informer.cache.Indexer;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.models.V1EndpointAddress;
@@ -27,6 +28,7 @@ import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1EndpointSubsetBuilder;
 import io.kubernetes.client.openapi.models.V1Endpoints;
 import io.kubernetes.client.openapi.models.V1EndpointsBuilder;
+import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
 import org.apache.shenyu.common.config.ShenyuConfig;
@@ -40,6 +42,7 @@ import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.k8s.common.IngressConfiguration;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.plugin.api.utils.SpringBeanUtils;
 import org.apache.shenyu.plugin.base.cache.BaseDataCache;
@@ -59,6 +62,7 @@ import reactor.core.publisher.Mono;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -78,7 +82,9 @@ public final class HttpRouteRequestHeaderModifierRoutingTest {
     @Test
     public void testHeaderMatchAndSameHeaderModifierKeepOriginalHeaderForRouteSelection() {
         DynamicKubernetesObject route = buildRouteWithHeaderMatchAndModifier();
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(emptySliceCache(), mockEndpointsLister()),
+                mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(route, List.of());
         Assertions.assertNull(config.getRuleRejectionMessage());
 
@@ -222,12 +228,17 @@ public final class HttpRouteRequestHeaderModifierRoutingTest {
         return new Lister<>(endpointsIndexer);
     }
 
-    private Lister<V1EndpointSlice> mockEndpointSliceLister() {
-        return new Lister<>(mock(Indexer.class));
+    private Cache<V1EndpointSlice> emptySliceCache() {
+        Cache<V1EndpointSlice> cache = new Cache<>();
+        cache.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,
+                ServiceEndpointDiscovery::indexEndpointSliceByService));
+        return cache;
     }
 
     private Lister<V1Service> mockServiceLister() {
-        return new Lister<>(mock(Indexer.class));
+        Cache<V1Service> cache = new Cache<>();
+        cache.add(new V1Service().metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SERVICE_NAME)));
+        return new Lister<>(cache);
     }
 
     private Lister<DynamicKubernetesObject> mockReferenceGrantLister() {

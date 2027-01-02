@@ -50,6 +50,7 @@ import org.apache.shenyu.k8s.common.GatewayApiConstants;
 import org.apache.shenyu.k8s.common.GatewayApiCrdVersions;
 import org.apache.shenyu.k8s.common.GatewayApiCrdVerifier;
 import org.apache.shenyu.k8s.common.GatewayApiOptions;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.apache.shenyu.k8s.reconciler.GatewayClassReconciler;
 import org.apache.shenyu.k8s.reconciler.GatewayReconciler;
@@ -201,7 +202,8 @@ public class GatewayApiControllerConfiguration {
     }
 
     @Bean("httproute-controller-manager")
-    @DependsOn({"httpRouteEndpointsHandler", "httpRouteEndpointSliceHandler", "httpRouteServiceHandler", "httpRouteNamespaceHandler"})
+    @DependsOn({"httpRouteEndpointsHandler", "httpRouteEndpointSliceHandler", "httpRouteServiceHandler",
+            "httpRouteNamespaceHandler", "serviceEndpointDiscovery"})
     public ControllerManager httpRouteControllerManager(
             @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory,
             @Qualifier("httproute-controller") final Controller httpRouteController) {
@@ -474,23 +476,34 @@ public class GatewayApiControllerConfiguration {
         return new GatewayApiOptions(servedPort, listenerPorts, addresses);
     }
 
+    /**
+     * Shared EndpointSlice discovery with legacy Endpoints fallback; registers its secondary index before startup.
+     *
+     * @param httpRouteFactory the HTTPRoute, Service, Endpoints, EndpointSlice and Namespace SharedInformerFactory
+     * @return the shared {@link ServiceEndpointDiscovery}
+     */
+    @Bean
+    public ServiceEndpointDiscovery serviceEndpointDiscovery(
+            @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory) {
+        SharedIndexInformer<V1EndpointSlice> endpointSliceInformer =
+                httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
+        SharedIndexInformer<V1Endpoints> endpointsInformer =
+                httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
+        return new ServiceEndpointDiscovery(endpointSliceInformer, endpointsInformer);
+    }
+
     @Bean
     public HttpRouteParser httpRouteParser(
+            final ServiceEndpointDiscovery serviceEndpointDiscovery,
             @Qualifier("httproute-shared-informer-factory") final SharedInformerFactory httpRouteFactory,
             @Qualifier("referencegrant-shared-informer-factory") final SharedInformerFactory referenceGrantFactory) {
         SharedIndexInformer<V1Service> serviceInformer =
                 httpRouteFactory.getExistingSharedIndexInformer(V1Service.class);
-        SharedIndexInformer<V1Endpoints> endpointsInformer =
-                httpRouteFactory.getExistingSharedIndexInformer(V1Endpoints.class);
-        SharedIndexInformer<V1EndpointSlice> endpointSliceInformer =
-                httpRouteFactory.getExistingSharedIndexInformer(V1EndpointSlice.class);
         SharedIndexInformer<DynamicKubernetesObject> referenceGrantInformer =
                 referenceGrantFactory.getExistingSharedIndexInformer(DynamicKubernetesObject.class);
         Lister<V1Service> serviceLister = new Lister<>(serviceInformer.getIndexer());
-        Lister<V1Endpoints> endpointsLister = new Lister<>(endpointsInformer.getIndexer());
-        Lister<V1EndpointSlice> endpointSliceLister = new Lister<>(endpointSliceInformer.getIndexer());
         Lister<DynamicKubernetesObject> referenceGrantLister = new Lister<>(referenceGrantInformer.getIndexer());
-        return new HttpRouteParser(endpointsLister, endpointSliceLister, serviceLister, referenceGrantLister);
+        return new HttpRouteParser(serviceEndpointDiscovery, serviceLister, referenceGrantLister);
     }
 
     @Bean

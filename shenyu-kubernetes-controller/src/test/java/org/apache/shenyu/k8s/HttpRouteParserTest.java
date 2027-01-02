@@ -20,6 +20,7 @@ package org.apache.shenyu.k8s;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import io.kubernetes.client.informer.cache.Cache;
 import io.kubernetes.client.informer.cache.Indexer;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.models.DiscoveryV1EndpointPort;
@@ -49,6 +50,7 @@ import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.k8s.common.IngressConfiguration;
 import org.apache.shenyu.k8s.common.PublishedUpstream;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -90,7 +92,7 @@ public final class HttpRouteParserTest {
             timeouts.addProperty("backendRequest", backend);
         }
         route.getRaw().getAsJsonObject("spec").getAsJsonArray("rules").get(0).getAsJsonObject().add("timeouts", timeouts);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         List<RuleData> rules = extractRules(parser.parse(route, List.of("one.example", "two.example")));
         Assertions.assertEquals(2, rules.size());
         for (RuleData rule : rules) {
@@ -109,7 +111,7 @@ public final class HttpRouteParserTest {
         JsonObject timeouts = new JsonObject();
         timeouts.addProperty("request", value);
         route.getRaw().getAsJsonObject("spec").getAsJsonArray("rules").get(0).getAsJsonObject().add("timeouts", timeouts);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(route, List.of());
         Assertions.assertTrue(config.getRouteConfigList().isEmpty());
         Assertions.assertTrue(config.getRuleRejectionMessage().contains("rule 0: timeouts.request"));
@@ -121,7 +123,7 @@ public final class HttpRouteParserTest {
         DynamicKubernetesObject route = buildHTTPRoute(NAMESPACE, "invalid", NAMESPACE, "gateway", SERVICE_NAME, SERVICE_PORT,
                 "/test", "Exact", null, null);
         route.getRaw().getAsJsonObject("spec").getAsJsonArray("rules").get(0).getAsJsonObject().add("timeouts", JsonParser.parseString(value));
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(route, List.of());
         Assertions.assertTrue(config.getRouteConfigList().isEmpty());
         Assertions.assertNotNull(config.getRuleRejectionMessage());
@@ -137,7 +139,7 @@ public final class HttpRouteParserTest {
         JsonObject second = new JsonObject();
         second.addProperty("timeouts", false);
         rules.add(second);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         Assertions.assertEquals("rule 0: filters are not supported by ShenYu", parser.parse(route, List.of()).getRuleRejectionMessage());
         rules.remove(0);
         Assertions.assertEquals("rule 0: timeouts must be an object", parser.parse(route, List.of()).getRuleRejectionMessage());
@@ -146,7 +148,7 @@ public final class HttpRouteParserTest {
     /** Changing either budget must reach the generated Divide rule. */
     @Test
     public void testRouteHandleCarriesBothTimeoutsIndependently() {
-        final HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        final HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         DynamicKubernetesObject route = buildHTTPRoute(NAMESPACE, "timeout-route", NAMESPACE,
                 "shenyu-gateway", SERVICE_NAME, SERVICE_PORT, "/slow", "Exact", null, null);
         JsonObject timeouts = new JsonObject();
@@ -173,7 +175,7 @@ public final class HttpRouteParserTest {
         timeouts.addProperty("backendRequest", "1500ms");
         route.getRaw().getAsJsonObject("spec").getAsJsonArray("rules").get(0).getAsJsonObject().add("timeouts", timeouts);
 
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         Assertions.assertTrue(parser.parse(route, List.of()).getRouteConfigList().isEmpty(),
                 "Rule with backendRequest > request must not be programmed");
     }
@@ -187,7 +189,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithPathPrefix() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -212,7 +214,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithExactPath() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -229,7 +231,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithRuleWithoutMatchesGetsMatchAllCondition() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -255,7 +257,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testSelectorConditionListsPaddedToFloor() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRouteWithHostnames(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -276,7 +278,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testMethodPresenceOutranksHeaderCount() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        final HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        final HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -314,7 +316,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testFirstRuleWinsFullPrecedenceTie() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
                 "/api", "PathPrefix", null, null);
@@ -331,7 +333,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testLongerPrefixOutranksBeyondTwelveCharacters() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
                 "/verylongapiprefix", "PathPrefix", null, null);
@@ -351,7 +353,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithHostnames() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRouteWithHostnames(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -384,7 +386,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithWildcardHostname() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRouteWithHostnames(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -406,7 +408,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithHeaderMatch() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -432,7 +434,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithMethodMatch() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -455,7 +457,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithQueryParam() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRouteWithQueryParams(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -490,7 +492,7 @@ public final class HttpRouteParserTest {
         unweighted.addProperty("port", 8080);
         backendRefs.add(unweighted);
 
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(httpRoute, List.of());
 
         List<SelectorData> selectors = extractSelectors(config);
@@ -600,7 +602,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testParseWithRootPathPrefixMatchesEveryPath() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -623,7 +625,7 @@ public final class HttpRouteParserTest {
         httpRoute.getRaw().getAsJsonObject("spec").getAsJsonArray("rules").get(0).getAsJsonObject()
                 .getAsJsonArray("backendRefs").get(0).getAsJsonObject().addProperty("group", "example.com");
 
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(httpRoute, List.of());
 
         Assertions.assertFalse(config.isAllBackendsResolved());
@@ -648,7 +650,7 @@ public final class HttpRouteParserTest {
                 .getAsJsonArray("backendRefs").add(brokenBackend);
 
         // first backend resolves to 10.0.0.1/2, second has no endpoints
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(httpRoute, List.of());
 
         Assertions.assertFalse(config.isAllBackendsResolved());
@@ -684,7 +686,7 @@ public final class HttpRouteParserTest {
                 .getAsJsonArray("backendRefs").get(0).getAsJsonObject()
                 .addProperty("name", "missing-service");
 
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(httpRoute, List.of());
 
         Assertions.assertFalse(config.isAllBackendsResolved());
@@ -702,8 +704,8 @@ public final class HttpRouteParserTest {
                 .withNewMetadata().withNamespace(NAMESPACE).withName(SERVICE_NAME).endMetadata()
                 .withSubsets(new V1EndpointSubsetBuilder()
                         .withAddresses(new V1EndpointAddress().ip("10.0.0.1"))
-                        .addNewPort().withName("web").withPort(8080).and()
-                        .addNewPort().withName("tls").withPort(8443).and()
+                        .addNewPort().withName("http").withPort(8080).and()
+                        .addNewPort().withName("https").withPort(8443).and()
                         .build())
                 .build();
         when(endpointsIndexer.getByKey(NAMESPACE + "/" + SERVICE_NAME)).thenReturn(endpoints);
@@ -720,7 +722,7 @@ public final class HttpRouteParserTest {
                 .build();
         when(serviceIndexer.getByKey(NAMESPACE + "/" + SERVICE_NAME)).thenReturn(service);
 
-        HttpRouteParser parser = new HttpRouteParser(new Lister<>(endpointsIndexer), mockEndpointSliceLister(), new Lister<>(serviceIndexer), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(new Lister<>(endpointsIndexer), new Lister<>(serviceIndexer), mockReferenceGrantLister());
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, 80,
                 "/**", "PathPrefix", null, null);
@@ -738,7 +740,7 @@ public final class HttpRouteParserTest {
     @Test
     public void testSelectorAndRuleIdsAreStableAcrossParses() {
         Lister<V1Endpoints> endpointsLister = mockEndpointsLister();
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRouteWithHostnames(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -767,7 +769,7 @@ public final class HttpRouteParserTest {
                 + "\"set\":[{\"name\":\"X-Header-Set\",\"value\":\"set-overwrites-values\"}],"
                 + "\"add\":[{\"name\":\"X-Header-Add\",\"value\":\"add-appends-values\"}],"
                 + "\"remove\":[\"X-Header-Remove\"]}}]", false);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
@@ -795,7 +797,7 @@ public final class HttpRouteParserTest {
     public void testRequestRedirectHostAndStatusTranslatesToRedirectPlugin() {
         DynamicKubernetesObject route = routeWithFilter("[{\"type\":\"RequestRedirect\","
                 + "\"requestRedirect\":{\"hostname\":\"example.org\",\"statusCode\":301}}]", true);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
@@ -838,7 +840,7 @@ public final class HttpRouteParserTest {
         DynamicKubernetesObject route = routeWithFilter("[{\"type\":\"RequestRedirect\","
                 + "\"requestRedirect\":{\"hostname\":\"example.org\"}}]", true);
         route.getRaw().getAsJsonObject("spec").getAsJsonArray("rules").get(0).getAsJsonObject().remove("matches");
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
@@ -866,7 +868,7 @@ public final class HttpRouteParserTest {
     public void testUnsupportedOrMalformedFiltersRejectRule(final String filterJson, final String expectedMessage,
                                                             final boolean removeBackendRefs) {
         DynamicKubernetesObject route = routeWithFilter(filterJson, removeBackendRefs);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
@@ -885,7 +887,7 @@ public final class HttpRouteParserTest {
         rule.remove("backendRefs");
         rule.add("filters", JsonParser.parseString("[{\"type\":\"RequestRedirect\",\"requestRedirect\":{"
                 + "\"hostname\":\"example.org\",\"path\":{\"type\":\"ReplacePrefixMatch\",\"replacePrefixMatch\":\"/new\"}}}]"));
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
@@ -902,7 +904,7 @@ public final class HttpRouteParserTest {
         rule.remove("backendRefs");
         rule.add("filters", JsonParser.parseString("[{\"type\":\"RequestRedirect\",\"requestRedirect\":{"
                 + "\"hostname\":\"example.org\"}}]"));
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
@@ -915,7 +917,7 @@ public final class HttpRouteParserTest {
     public void testEmptyRequestHeaderModifierEmitsOnlyDivideConfig() {
         DynamicKubernetesObject route = routeWithFilter("[{\"type\":\"RequestHeaderModifier\","
                 + "\"requestHeaderModifier\":{}}]", false);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
@@ -926,7 +928,7 @@ public final class HttpRouteParserTest {
 
     private void assertRedirect(final String filterJson, final String expectedUri, final int expectedStatus) {
         DynamicKubernetesObject route = routeWithFilter(filterJson, true);
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
         ShenyuMemoryConfig config = parser.parse(route, List.of());
 
         Assertions.assertNull(config.getRuleRejectionMessage());
@@ -1016,11 +1018,11 @@ public final class HttpRouteParserTest {
                         .build())
                 .build();
         when(endpointsIndexer.getByKey(NAMESPACE + "/" + SERVICE_NAME)).thenReturn(endpoints);
-        return new HttpRouteParser(new Lister<>(endpointsIndexer), mockEndpointSliceLister(),
+        return parserFor(new Lister<>(endpointsIndexer),
                 serviceListerWithTargetPort(servicePortName, 80, "web"), mockReferenceGrantLister());
     }
 
-    /** Multiple slices are merged; unready endpoints are skipped while ready addresses from other slices are kept. */
+    /** Multiple slices are merged; unready endpoints are emitted with weight 0 and notReady=true while ready addresses remain admitted. */
     @Test
     public void testEndpointSliceMergesMultipleSlicesAndSkipsUnreadyEndpoints() {
         V1EndpointSlice unready = buildEndpointSlice("test-service-a", SERVICE_NAME, "web", 8081,
@@ -1038,7 +1040,10 @@ public final class HttpRouteParserTest {
         Assertions.assertEquals("[]", extractSelectors(config).get(0).getHandle());
         List<PublishedUpstream> upstreams = extractUpstreams(config);
         Assertions.assertEquals(List.of("10.0.0.2:8081", "10.0.0.3:8081"),
-                upstreams.stream().map(PublishedUpstream::url).toList());
+                upstreams.stream().filter(PublishedUpstream::isAdmitted).map(PublishedUpstream::url).toList());
+        List<PublishedUpstream> excluded = upstreams.stream().filter(u -> !u.isAdmitted()).toList();
+        Assertions.assertEquals(1, excluded.size());
+        Assertions.assertEquals(PublishedUpstream.of("10.0.0.1:8081", "http://", 0, null, false, true), excluded.get(0));
     }
 
     /** An endpoint that two slices of one Service list at the same time, as happens while slices are updated, is resolved once. */
@@ -1077,8 +1082,12 @@ public final class HttpRouteParserTest {
         Assertions.assertEquals("BackendNotFound", config.getUnresolvedReason());
         Assertions.assertEquals("[]", extractSelectors(config).get(0).getHandle());
         List<PublishedUpstream> upstreams = extractUpstreams(config);
-        Assertions.assertTrue(upstreams.stream().noneMatch(upstream -> "10.0.0.1:8080".equals(upstream.url())
-                || upstream.url().startsWith("10.0.0.1:")));
+        Assertions.assertEquals(List.of(PublishedUpstream.of("10.0.0.1:8080", "http://", 0, null, false, true)),
+                upstreams.stream().filter(u -> !u.isAdmitted()).toList());
+        Assertions.assertEquals(List.of("127.0.0.1:1"),
+                upstreams.stream().filter(PublishedUpstream::isAdmitted).map(PublishedUpstream::url).toList());
+        Assertions.assertTrue(upstreams.stream().noneMatch(upstream -> "10.0.0.1:80".equals(upstream.url())
+                || "10.0.0.2:80".equals(upstream.url())));
     }
 
     /** A named targetPort absent from the slice ports reports BackendNotFound. */
@@ -1164,7 +1173,7 @@ public final class HttpRouteParserTest {
                         .build())
                 .build();
         when(endpointsIndexer.getByKey(NAMESPACE + "/" + SERVICE_NAME)).thenReturn(endpoints);
-        HttpRouteParser parser = new HttpRouteParser(new Lister<>(endpointsIndexer), mockEndpointSliceLister(),
+        HttpRouteParser parser = parserFor(new Lister<>(endpointsIndexer),
                 mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route", NAMESPACE, "shenyu-gateway",
@@ -1180,9 +1189,26 @@ public final class HttpRouteParserTest {
 
     private HttpRouteParser sliceParser(final List<V1EndpointSlice> slices, final String namespace,
                                         final Lister<V1Endpoints> endpointsLister, final Lister<V1Service> serviceLister) {
-        Indexer<V1EndpointSlice> sliceIndexer = mock(Indexer.class);
-        when(sliceIndexer.byIndex("namespace", namespace)).thenReturn(slices);
-        return new HttpRouteParser(endpointsLister, new Lister<>(sliceIndexer), serviceLister, mockReferenceGrantLister());
+        Cache<V1EndpointSlice> sliceCache = emptySliceCache();
+        for (V1EndpointSlice slice : slices) {
+            sliceCache.add(slice);
+        }
+        return new HttpRouteParser(new ServiceEndpointDiscovery(sliceCache, endpointsLister),
+                serviceLister, mockReferenceGrantLister());
+    }
+
+    private HttpRouteParser parserFor(final Lister<V1Endpoints> endpointsLister,
+                                      final Lister<V1Service> serviceLister,
+                                      final Lister<DynamicKubernetesObject> referenceGrantLister) {
+        return new HttpRouteParser(new ServiceEndpointDiscovery(emptySliceCache(), endpointsLister),
+                serviceLister, referenceGrantLister);
+    }
+
+    private Cache<V1EndpointSlice> emptySliceCache() {
+        Cache<V1EndpointSlice> sliceCache = new Cache<>();
+        sliceCache.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,
+                ServiceEndpointDiscovery::indexEndpointSliceByService));
+        return sliceCache;
     }
 
     private List<String> resolvedUpstreamUrls(final HttpRouteParser parser) {
@@ -1258,14 +1284,13 @@ public final class HttpRouteParserTest {
         return new Lister<>(endpointsIndexer);
     }
 
-    /** Empty EndpointSlice lister: these cases exercise the legacy Endpoints fallback. */
-    private Lister<V1EndpointSlice> mockEndpointSliceLister() {
-        return new Lister<>(mock(Indexer.class));
-    }
-
-    /** Empty Service lister: the parser falls back to the Endpoints-only port heuristic, which is what the pre-existing parser tests exercise. */
+    /** Portless Service stubs: pre-existing parser tests exercise the portless-Service fallback while missing-service remains absent. */
     private Lister<V1Service> mockServiceLister() {
-        return new Lister<>(mock(Indexer.class));
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(new V1Service().metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SERVICE_NAME)));
+        serviceCache.add(new V1Service().metadata(new V1ObjectMeta().namespace(NAMESPACE).name("canary")));
+        serviceCache.add(new V1Service().metadata(new V1ObjectMeta().namespace("other-ns").name(SERVICE_NAME)));
+        return new Lister<>(serviceCache);
     }
 
     /** Empty ReferenceGrant lister: same-namespace backendRefs never consult grants, so all existing parser tests are unaffected by grant matching. */
@@ -1286,7 +1311,7 @@ public final class HttpRouteParserTest {
 
         Indexer<DynamicKubernetesObject> grantIndexer = mock(Indexer.class);
         when(grantIndexer.byIndex("namespace", "other-ns")).thenReturn(List.of(buildServiceGrant("other-ns", NAMESPACE, null)));
-        HttpRouteParser parser = new HttpRouteParser(endpointsLister, mockEndpointSliceLister(), mockServiceLister(), new Lister<>(grantIndexer));
+        HttpRouteParser parser = parserFor(endpointsLister, mockServiceLister(), new Lister<>(grantIndexer));
 
         DynamicKubernetesObject httpRoute = buildHTTPRoute(NAMESPACE, "test-route",
                 NAMESPACE, "shenyu-gateway", SERVICE_NAME, SERVICE_PORT,
@@ -1344,7 +1369,7 @@ public final class HttpRouteParserTest {
     /** Route fields the controller cannot honour are rejected with a clear status message instead of being silently ignored. */
     @Test
     public void testUnsupportedRouteFieldsAreRejected() {
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject retry = buildHTTPRoute(NAMESPACE, "retry", NAMESPACE, "gateway", SERVICE_NAME, SERVICE_PORT,
                 "/test", "Exact", null, null);
@@ -1380,7 +1405,7 @@ public final class HttpRouteParserTest {
     /** RegularExpression values are compiled with RE2 at parse time so unsupported PCRE syntax rejects the route. */
     @Test
     public void testRegularExpressionValuesAreValidatedWithRe2() {
-        HttpRouteParser parser = new HttpRouteParser(mockEndpointsLister(), mockEndpointSliceLister(), mockServiceLister(), mockReferenceGrantLister());
+        HttpRouteParser parser = parserFor(mockEndpointsLister(), mockServiceLister(), mockReferenceGrantLister());
 
         DynamicKubernetesObject invalidPath = buildHTTPRoute(NAMESPACE, "invalid-regex", NAMESPACE, "gateway",
                 SERVICE_NAME, SERVICE_PORT, "(?=orders)", "RegularExpression", null, null);

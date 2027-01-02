@@ -760,6 +760,55 @@ public final class ShenyuCacheRepositoryTest {
     }
 
     @Test
+    public void testRepositoryMergesAdmittedOverExcludedForSameAddress() {
+        TestHarness harness = newHarness();
+        PublishedUpstream admitted = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_NINE, "uid-ok", false, false);
+        PublishedUpstream notReady = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_TEN, "uid-nr", false, true);
+        SelectorData selectorData = selector(SELECTOR_ID, "[]", 1);
+
+        harness.repository.saveOrUpdateSelectorData(selectorData, List.of(notReady, admitted));
+        ArgumentCaptor<DiscoverySyncData> captor = ArgumentCaptor.forClass(DiscoverySyncData.class);
+        Mockito.verify(harness.discoverySubscriber, Mockito.times(1)).onSubscribe(captor.capture());
+        List<DiscoveryUpstreamData> emitted = captor.getValue().getUpstreamDataList();
+        Assertions.assertEquals(1, emitted.size());
+        Assertions.assertEquals(WEIGHT_NINE, emitted.get(0).getWeight());
+        Map<String, Object> props = GsonUtils.getInstance().convertToMap(emitted.get(0).getProps());
+        Assertions.assertEquals("uid-ok", props.get("instanceId"));
+        Assertions.assertNull(props.get("notReady"));
+        Assertions.assertNull(props.get("draining"));
+    }
+
+    @Test
+    public void testRepositoryMergesAllExcludedPreservingWinningRecord() {
+        TestHarness harness = newHarness();
+        PublishedUpstream draining = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_TEN, "uid-a", true, false);
+        PublishedUpstream notReady = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, WEIGHT_TEN, "uid-z", false, true);
+        SelectorData selectorData = selector(SELECTOR_ID, "[]", 1);
+
+        harness.repository.saveOrUpdateSelectorData(selectorData, List.of(draining, notReady));
+        ArgumentCaptor<DiscoverySyncData> captor = ArgumentCaptor.forClass(DiscoverySyncData.class);
+        Mockito.verify(harness.discoverySubscriber, Mockito.times(1)).onSubscribe(captor.capture());
+        DiscoveryUpstreamData emitted = captor.getValue().getUpstreamDataList().get(0);
+        Assertions.assertEquals(0, emitted.getWeight());
+        Map<String, Object> props = GsonUtils.getInstance().convertToMap(emitted.getProps());
+        Assertions.assertEquals("uid-z", props.get("instanceId"));
+        Assertions.assertEquals("true", String.valueOf(props.get("notReady")));
+        Assertions.assertNull(props.get("draining"));
+
+        // Same instanceId excluded with both draining and notReady -> draining wins.
+        Mockito.clearInvocations(harness.discoverySubscriber, harness.pluginSubscriber);
+        PublishedUpstream sameUidNotReady = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, 0, "uid-a", false, true);
+        harness.repository.saveOrUpdateSelectorData(selectorData, List.of(sameUidNotReady, draining));
+        ArgumentCaptor<DiscoverySyncData> sameUidCaptor = ArgumentCaptor.forClass(DiscoverySyncData.class);
+        Mockito.verify(harness.discoverySubscriber, Mockito.times(1)).onSubscribe(sameUidCaptor.capture());
+        Map<String, Object> sameUidProps = GsonUtils.getInstance().convertToMap(
+                sameUidCaptor.getValue().getUpstreamDataList().get(0).getProps());
+        Assertions.assertEquals("uid-a", sameUidProps.get("instanceId"));
+        Assertions.assertEquals("true", String.valueOf(sameUidProps.get("draining")));
+        Assertions.assertNull(sameUidProps.get("notReady"));
+    }
+
+    @Test
     public void testDefaultBackendSelectorIdHandoffRepublishesIdenticalUpstreams() {
         TestHarness harness = newHarness();
         PublishedUpstream first = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, DEFAULT_WEIGHT);
