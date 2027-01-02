@@ -17,6 +17,7 @@
 
 package org.apache.shenyu.k8s.parser;
 
+import com.google.common.math.IntMath;
 import com.google.common.math.LongMath;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -54,6 +55,8 @@ import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -163,6 +166,8 @@ public class HttpRouteParser {
     private static final int MIN_PORT = 1;
 
     private static final int MAX_PORT = 65535;
+
+    private static final long INVALID_PORT_SENTINEL = -1L;
 
     private static final Set<Integer> REDIRECT_STATUS_CODES = Set.of(301, 302, 303, 307, 308);
 
@@ -927,7 +932,7 @@ public class HttpRouteParser {
             BackendRefOutcome outcome = resolveBackendRef(element.getAsJsonObject(), namespace, routeName);
             if (Objects.nonNull(outcome.unresolvedReason)) {
                 unresolvedCount++;
-                invalidWeightedShare += Math.max(0, outcome.declaredWeight);
+                invalidWeightedShare = IntMath.saturatedAdd(invalidWeightedShare, Math.max(0, outcome.declaredWeight));
                 if (Objects.isNull(unresolvedReason)) {
                     unresolvedReason = outcome.unresolvedReason;
                 }
@@ -1040,7 +1045,7 @@ public class HttpRouteParser {
             return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight);
         }
         // Branch 2: declared port must bind to a TCP Service port (or headless portless Service rule).
-        Long backendRefPort = JsonFields.getLong(backendRef, FIELD_PORT);
+        Long backendRefPort = parseBackendPort(backendRef);
         Function<List<CoreV1EndpointPort>, CoreV1EndpointPort> portBinder =
                 buildPortBinder(service, backendRefPort, namespace, routeName);
         if (Objects.isNull(portBinder)) {
@@ -1054,21 +1059,30 @@ public class HttpRouteParser {
                                                                                    final Long backendRefPort,
                                                                                    final String namespace,
                                                                                    final String routeName) {
+        if (Objects.nonNull(backendRefPort) && !isValidPortRange(backendRefPort)) {
+            logUnmatchedBackendPort(service, backendRefPort, namespace, routeName);
+            return null;
+        }
         List<V1ServicePort> servicePorts = servicePortsOf(service);
         if (servicePorts.isEmpty()) {
             return tcpPorts -> matchPortlessServiceEndpointPort(tcpPorts, backendRefPort);
         }
         V1ServicePort selected = selectServicePort(servicePorts, backendRefPort);
         if (Objects.isNull(selected)) {
-            String backendNamespace = Objects.isNull(service.getMetadata()) ? null : service.getMetadata().getNamespace();
-            String serviceName = Objects.isNull(service.getMetadata()) ? null : service.getMetadata().getName();
-            LOG.warn("HTTPRoute {}/{} backendRef to Service {}/{}: no TCP service port matches {}",
-                    namespace, routeName, backendNamespace, serviceName,
-                    Objects.isNull(backendRefPort) ? "the multiple ports of the service" : backendRefPort);
+            logUnmatchedBackendPort(service, backendRefPort, namespace, routeName);
             return null;
         }
         String servicePortName = normalizePortName(selected.getName());
         return tcpPorts -> matchEndpointPortByName(tcpPorts, servicePortName);
+    }
+
+    private static void logUnmatchedBackendPort(final V1Service service, final Long backendRefPort,
+                                                final String namespace, final String routeName) {
+        String backendNamespace = Objects.isNull(service.getMetadata()) ? null : service.getMetadata().getNamespace();
+        String serviceName = Objects.isNull(service.getMetadata()) ? null : service.getMetadata().getName();
+        LOG.warn("HTTPRoute {}/{} backendRef to Service {}/{}: no TCP service port matches {}",
+                namespace, routeName, backendNamespace, serviceName,
+                Objects.isNull(backendRefPort) ? "the multiple ports of the service" : backendRefPort);
     }
 
     private BackendRefOutcome resolveEndpointsForValidBackend(final V1Service service,
@@ -1108,11 +1122,42 @@ public class HttpRouteParser {
         if (Objects.isNull(backendRef) || !backendRef.has(FIELD_WEIGHT) || backendRef.get(FIELD_WEIGHT).isJsonNull()) {
             return 1;
         }
-        Long raw = JsonFields.getLong(backendRef, FIELD_WEIGHT);
-        if (Objects.isNull(raw) || raw <= 0L) {
+        BigInteger exact = readExactInteger(backendRef, FIELD_WEIGHT);
+        if (Objects.isNull(exact) || exact.signum() <= 0) {
             return 0;
         }
-        return (int) Math.min(Integer.MAX_VALUE, raw);
+        if (exact.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
+            return Integer.MAX_VALUE;
+        }
+        return exact.intValue();
+    }
+
+    private static Long parseBackendPort(final JsonObject backendRef) {
+        if (Objects.isNull(backendRef) || !backendRef.has(FIELD_PORT) || backendRef.get(FIELD_PORT).isJsonNull()) {
+            return null;
+        }
+        BigInteger exact = readExactInteger(backendRef, FIELD_PORT);
+        if (Objects.isNull(exact) || exact.compareTo(BigInteger.valueOf(MIN_PORT)) < 0
+                || exact.compareTo(BigInteger.valueOf(MAX_PORT)) > 0) {
+            return INVALID_PORT_SENTINEL;
+        }
+        return exact.longValue();
+    }
+
+    private static BigInteger readExactInteger(final JsonObject obj, final String field) {
+        JsonElement element = obj.get(field);
+        if (!element.isJsonPrimitive() || !element.getAsJsonPrimitive().isNumber()) {
+            return null;
+        }
+        try {
+            return new BigDecimal(element.getAsString()).toBigIntegerExact();
+        } catch (NumberFormatException | ArithmeticException ex) {
+            return null;
+        }
+    }
+
+    private static boolean isValidPortRange(final long port) {
+        return port >= MIN_PORT && port <= MAX_PORT;
     }
 
     private static String normalizePortName(final String portName) {
@@ -1135,20 +1180,20 @@ public class HttpRouteParser {
     private static CoreV1EndpointPort matchPortlessServiceEndpointPort(final List<CoreV1EndpointPort> tcpPorts,
                                                                        final Long servicePort) {
         if (Objects.nonNull(servicePort)) {
-            if (servicePort < MIN_PORT || servicePort > MAX_PORT) {
+            if (!isValidPortRange(servicePort)) {
                 return null;
             }
-            if (tcpPorts.isEmpty() || containsPort(tcpPorts, servicePort)) {
+            if (tcpPorts.isEmpty() || containsPortOrWildcard(tcpPorts, servicePort)) {
                 return new CoreV1EndpointPort().port(servicePort.intValue());
             }
             return null;
         }
-        return tcpPorts.size() == 1 ? tcpPorts.get(0) : null;
+        return tcpPorts.size() == 1 && Objects.nonNull(tcpPorts.get(0).getPort()) ? tcpPorts.get(0) : null;
     }
 
-    private static boolean containsPort(final List<CoreV1EndpointPort> tcpPorts, final long targetPort) {
+    private static boolean containsPortOrWildcard(final List<CoreV1EndpointPort> tcpPorts, final long targetPort) {
         for (CoreV1EndpointPort endpointPort : tcpPorts) {
-            if (Objects.nonNull(endpointPort.getPort()) && endpointPort.getPort().longValue() == targetPort) {
+            if (Objects.isNull(endpointPort.getPort()) || endpointPort.getPort().longValue() == targetPort) {
                 return true;
             }
         }

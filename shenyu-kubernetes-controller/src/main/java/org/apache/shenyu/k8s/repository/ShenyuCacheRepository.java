@@ -373,7 +373,9 @@ public class ShenyuCacheRepository {
             }
             hasAdmitted = true;
             admittedWeight += entry.weight();
-            admittedInstanceId = minNonNull(admittedInstanceId, entry.instanceId());
+            if (PublishedUpstream.compareInstanceId(entry.instanceId(), admittedInstanceId) < 0) {
+                admittedInstanceId = entry.instanceId();
+            }
         }
         if (hasAdmitted) {
             int weight = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, admittedWeight));
@@ -406,16 +408,6 @@ public class ShenyuCacheRepository {
             return !candidate.draining();
         }
         return PublishedUpstream.compareInstanceId(candidate.instanceId(), current.instanceId()) < 0;
-    }
-
-    private static String minNonNull(final String current, final String candidate) {
-        if (Objects.isNull(candidate)) {
-            return current;
-        }
-        if (Objects.isNull(current) || candidate.compareTo(current) < 0) {
-            return candidate;
-        }
-        return current;
     }
 
     private void publishDiscoveryUpstreams(final SelectorData selectorData, final List<PublishedUpstream> snapshot) {

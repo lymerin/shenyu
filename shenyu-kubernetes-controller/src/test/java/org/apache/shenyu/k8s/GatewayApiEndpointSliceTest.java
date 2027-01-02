@@ -20,6 +20,9 @@ package org.apache.shenyu.k8s;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import io.kubernetes.client.custom.IntOrString;
+import io.kubernetes.client.extended.controller.reconciler.Request;
+import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
+import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.cache.Cache;
 import io.kubernetes.client.informer.cache.Lister;
 import io.kubernetes.client.openapi.models.CoreV1EndpointPort;
@@ -44,6 +47,7 @@ import org.apache.shenyu.k8s.common.PublishedUpstream;
 import org.apache.shenyu.k8s.common.ShenyuMemoryConfig;
 import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.k8s.parser.HttpRouteParser;
+import org.apache.shenyu.k8s.reconciler.HttpRouteEndpointSliceHandler;
 import org.apache.shenyu.k8s.repository.ShenyuCacheRepository;
 import org.apache.shenyu.loadbalancer.cache.UpstreamCacheManager;
 import org.apache.shenyu.loadbalancer.entity.Upstream;
@@ -418,6 +422,95 @@ public final class GatewayApiEndpointSliceTest {
         Assertions.assertTrue(config.isAllBackendsResolved());
         Assertions.assertEquals(List.of("10.0.0.1:8080", "10.1.0.1:8081"),
                 config.getRouteConfigList().get(0).getUpstreams().stream().map(PublishedUpstream::url).toList());
+    }
+
+    @Test
+    public void testMalformedExplicitPortRejectedAndInvalidWeightsSaturate() {
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
+        sliceCache.add(slice("primary-a", SVC_PRIMARY, PORT_8080, List.of(endpoint("10.0.0.1", true, false, "p1"))));
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(namedService(SVC_PRIMARY, "uid-p"));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(sliceCache, new Lister<>(new Cache<>())),
+                new Lister<>(serviceCache), new Lister<>(new Cache<>()));
+
+        for (Object badPort : List.of("bad", 80.5, 65536)) {
+            JsonObject ref = new JsonObject();
+            ref.addProperty("name", SVC_PRIMARY);
+            if (badPort instanceof String text) {
+                ref.addProperty("port", text);
+            } else {
+                ref.addProperty("port", (Number) badPort);
+            }
+            ShenyuMemoryConfig config = parser.parse(routeWithBackends(List.of(ref)), List.of());
+            Assertions.assertFalse(config.isAllBackendsResolved());
+            Assertions.assertEquals("BackendNotFound", config.getUnresolvedReason());
+        }
+
+        JsonObject missingA = backendRef("missing-a", PORT_80, Integer.MAX_VALUE);
+        JsonObject missingB = backendRef("missing-b", PORT_80, Integer.MAX_VALUE);
+        ShenyuMemoryConfig overflowConfig = parser.parse(routeWithBackends(List.of(missingA, missingB)), List.of());
+        Assertions.assertFalse(overflowConfig.isAllBackendsResolved());
+        Assertions.assertEquals(List.of(FAIL_TARGET_URL),
+                overflowConfig.getRouteConfigList().get(0).getUpstreams().stream().map(PublishedUpstream::url).toList());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testLateEndpointSliceSupersedesEndpointsFallbackAndRelabelMigratesIndex() {
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
+        Cache<V1Endpoints> endpointsCache = new Cache<>();
+        endpointsCache.add(new V1Endpoints()
+                .metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SVC_PRIMARY))
+                .subsets(List.of(new V1EndpointSubset()
+                        .ports(List.of(new CoreV1EndpointPort().name(PORT_NAME).port(PORT_8080).protocol("TCP")))
+                        .addresses(List.of(new V1EndpointAddress().ip("10.0.0.9"))))));
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(namedService(SVC_PRIMARY, "uid-p"));
+        serviceCache.add(namedService(SVC_CANARY, "uid-c"));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(sliceCache, new Lister<>(endpointsCache)),
+                new Lister<>(serviceCache), new Lister<>(new Cache<>()));
+
+        TestHarness harness = newHarness();
+        DynamicKubernetesObject route = routeWithBackend(SVC_PRIMARY, PORT_80, 1);
+        apply(harness.repository, parser.parse(route, List.of()));
+        Assertions.assertNotNull(findCached(lastSelectorId, "10.0.0.9:8080"));
+
+        // Late EndpointSlice arrives and overrides the legacy Endpoints fallback.
+        V1EndpointSlice primarySlice = slice("shared-slice", SVC_PRIMARY, PORT_8080,
+                List.of(endpoint("10.0.0.1", true, false, "p1")));
+        sliceCache.add(primarySlice);
+        apply(harness.repository, parser.parse(route, List.of()));
+        Assertions.assertNull(findCached(lastSelectorId, "10.0.0.9:8080"));
+        Assertions.assertNotNull(findCached(lastSelectorId, "10.0.0.1:8080"));
+
+        // Relabel slice from primary to canary: both Service routes are enqueued and the index migrates.
+        Cache<DynamicKubernetesObject> routeCache = new Cache<>();
+        DynamicKubernetesObject canaryRoute = routeWithBackends(List.of(backendRef(SVC_CANARY, PORT_80, 1)));
+        canaryRoute.getMetadata().setName("canary-route");
+        routeCache.add(route);
+        routeCache.add(canaryRoute);
+        SharedIndexInformer<DynamicKubernetesObject> routeInformer = Mockito.mock(SharedIndexInformer.class);
+        Mockito.when(routeInformer.getIndexer()).thenReturn(routeCache);
+        Mockito.doAnswer(invocation -> {
+            routeCache.addIndexers(invocation.getArgument(0));
+            return null;
+        }).when(routeInformer).addIndexers(Mockito.any());
+        RateLimitingQueue<Request> queue = Mockito.mock(RateLimitingQueue.class);
+        HttpRouteEndpointSliceHandler handler = new HttpRouteEndpointSliceHandler(routeInformer, queue);
+
+        V1EndpointSlice canarySlice = slice("shared-slice", SVC_CANARY, PORT_8080,
+                List.of(endpoint("10.0.0.1", true, false, "p1")));
+        sliceCache.update(canarySlice);
+        handler.onUpdate(primarySlice, canarySlice);
+
+        Mockito.verify(queue).add(new Request(NAMESPACE, "test-route"));
+        Mockito.verify(queue).add(new Request(NAMESPACE, "canary-route"));
+        Assertions.assertTrue(sliceCache.byIndex(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,
+                NAMESPACE + "/" + SVC_PRIMARY).isEmpty());
+        Assertions.assertEquals(1, sliceCache.byIndex(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,
+                NAMESPACE + "/" + SVC_CANARY).size());
     }
 
     private void apply(final ShenyuCacheRepository repository, final ShenyuMemoryConfig config) {

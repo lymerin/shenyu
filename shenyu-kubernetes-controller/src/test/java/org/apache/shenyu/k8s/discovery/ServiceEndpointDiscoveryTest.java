@@ -288,21 +288,27 @@ public final class ServiceEndpointDiscoveryTest {
         V1EndpointSlice v4Slice = slice("slice-v4-space", "IPv4",
                 List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
                 List.of(endpoint(" 10.0.0.1 ", true, false, "pod-a"),
-                        endpoint("10.0.0.1", true, false, "pod-a")),
+                        endpoint("10.0.0.1", true, false, "pod-a"),
+                        endpoint("not-an-ip", true, false, "pod-bad"),
+                        endpoint("2001:db8::9", true, false, "pod-wrong-family")),
                 List.of());
         List<ServiceEndpoint> v4Resolved = discovery(List.of(v4Slice), null)
                 .resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
         Assertions.assertEquals(List.of(new ServiceEndpoint("10.0.0.1", PORT_8080, "pod-a", EndpointState.ADMITTED)),
                 v4Resolved);
 
-        V1EndpointSlice v6Slice = slice("slice-v6-case", "IPv6",
+        V1EndpointSlice v6Expanded = slice("slice-v6-expanded", "IPv6",
                 List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
-                List.of(endpoint("2001:DB8::1", true, false, "pod-v6"),
-                        endpoint("[2001:db8::1]", true, false, "pod-v6")),
+                List.of(endpoint("2001:0DB8:0000:0000:0000:0000:0000:0001", true, false, "pod-v6"),
+                        endpoint("10.0.0.99", true, false, "pod-v4-in-v6")),
                 List.of());
-        List<ServiceEndpoint> v6Resolved = discovery(List.of(v6Slice), null)
+        V1EndpointSlice v6Compressed = slice("slice-v6-compressed", "IPv6",
+                List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint("[2001:db8::1]", false, true, "pod-v6")),
+                List.of());
+        List<ServiceEndpoint> v6Resolved = discovery(List.of(v6Expanded, v6Compressed), null)
                 .resolve(service(SERVICE_UID, List.of("IPv6")), portByName(PORT_NAME));
-        Assertions.assertEquals(List.of(new ServiceEndpoint("2001:db8::1", PORT_8080, "pod-v6", EndpointState.ADMITTED)),
+        Assertions.assertEquals(List.of(new ServiceEndpoint("2001:db8::1", PORT_8080, "pod-v6", EndpointState.DRAINING)),
                 v6Resolved);
         Assertions.assertEquals("[2001:db8::1]:8080", v6Resolved.get(0).toAuthority());
     }
@@ -315,12 +321,57 @@ public final class ServiceEndpointDiscoveryTest {
         ServiceEndpointDiscovery discovery = discovery(List.of(tcpWildcard), null);
 
         List<ServiceEndpoint> portlessResolved = discovery.resolve(service(SERVICE_UID, List.of()),
-                tcpPorts -> tcpPorts.isEmpty() ? new CoreV1EndpointPort().port(PORT_8080) : null);
+                tcpPorts -> tcpPorts.isEmpty() || tcpPorts.stream().anyMatch(p -> Objects.isNull(p.getPort()))
+                        ? new CoreV1EndpointPort().port(PORT_8080) : null);
         Assertions.assertEquals(List.of(new ServiceEndpoint(IP_A, PORT_8080, "pod-a", EndpointState.ADMITTED)),
                 portlessResolved);
 
         List<ServiceEndpoint> namedResolved = discovery.resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
         Assertions.assertTrue(namedResolved.isEmpty());
+    }
+
+    @Test
+    public void testInvalidNumericPortsRejectedAndMixedWildcardSliceSupported() {
+        V1EndpointSlice invalidPorts = slice("slice-invalid-ports", "IPv4",
+                List.of(slicePort(PORT_NAME, 0, "TCP"), slicePort("too-high", 65536, "TCP")),
+                List.of(endpoint(IP_A, true, false, "pod-bad")), List.of());
+        List<ServiceEndpoint> invalidResolved = discovery(List.of(invalidPorts), null)
+                .resolve(service(SERVICE_UID, List.of()),
+                        tcpPorts -> tcpPorts.isEmpty() ? new CoreV1EndpointPort().port(PORT_8080) : null);
+        Assertions.assertTrue(invalidResolved.isEmpty(), "TCP/0 and TCP/65536 must be rejected, not treated as wildcard");
+
+        V1EndpointSlice mixedWildcard = slice("slice-mixed-wildcard", "IPv4",
+                List.of(new DiscoveryV1EndpointPort().protocol("TCP"), slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint(IP_B, true, false, "pod-mixed")), List.of());
+        ServiceEndpointDiscovery mixedDiscovery = discovery(List.of(mixedWildcard), null);
+        List<ServiceEndpoint> explicitMatch = mixedDiscovery.resolve(service(SERVICE_UID, List.of()),
+                tcpPorts -> tcpPorts.stream().anyMatch(p -> Objects.isNull(p.getPort()))
+                        ? new CoreV1EndpointPort().port(9090) : null);
+        Assertions.assertEquals(List.of(new ServiceEndpoint(IP_B, 9090, "pod-mixed", EndpointState.ADMITTED)),
+                explicitMatch);
+        List<ServiceEndpoint> namedMatch = mixedDiscovery.resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
+        Assertions.assertEquals(List.of(new ServiceEndpoint(IP_B, PORT_8080, "pod-mixed", EndpointState.ADMITTED)),
+                namedMatch);
+    }
+
+    @Test
+    public void testStaleServiceOwnedEndpointsFallbackIsSkipped() {
+        V1Endpoints staleEndpoints = endpoints(
+                List.of(new CoreV1EndpointPort().name(PORT_NAME).port(PORT_8080).protocol("TCP")),
+                List.of(new V1EndpointAddress().ip(IP_A)), List.of());
+        staleEndpoints.getMetadata().ownerReferences(List.of(serviceOwner(OLD_SERVICE_UID)));
+
+        List<ServiceEndpoint> resolved = discovery(List.of(), staleEndpoints)
+                .resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
+        Assertions.assertTrue(resolved.isEmpty());
+
+        V1Endpoints ownerlessEndpoints = endpoints(
+                List.of(new CoreV1EndpointPort().name(PORT_NAME).port(PORT_8080).protocol("TCP")),
+                List.of(new V1EndpointAddress().ip(IP_B)), List.of());
+        List<ServiceEndpoint> ownerlessResolved = discovery(List.of(), ownerlessEndpoints)
+                .resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
+        Assertions.assertEquals(List.of(new ServiceEndpoint(IP_B, PORT_8080, null, EndpointState.ADMITTED)),
+                ownerlessResolved);
     }
 
     private static ServiceEndpointDiscovery discovery(final List<V1EndpointSlice> slices, final V1Endpoints fallback) {

@@ -17,6 +17,7 @@
 
 package org.apache.shenyu.k8s.discovery;
 
+import com.google.common.net.InetAddresses;
 import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.informer.cache.Indexer;
 import io.kubernetes.client.informer.cache.Lister;
@@ -39,12 +40,14 @@ import org.apache.shenyu.k8s.common.PublishedUpstream;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.Function;
@@ -83,6 +86,10 @@ public final class ServiceEndpointDiscovery {
     private static final int STATE_RANK_NOT_READY = 1;
 
     private static final int STATE_RANK_DRAINING = 2;
+
+    private static final int MIN_PORT = 1;
+
+    private static final int MAX_PORT = 65535;
 
     private final Indexer<V1EndpointSlice> endpointSliceIndexer;
 
@@ -169,7 +176,8 @@ public final class ServiceEndpointDiscovery {
         if (CollectionUtils.isNotEmpty(slices)) {
             return resolveFromSlices(service, slices, binder);
         }
-        return resolveFromEndpoints(namespace, serviceName, binder);
+        String serviceUid = StringUtils.trimToNull(service.getMetadata().getUid());
+        return resolveFromEndpoints(namespace, serviceName, serviceUid, binder);
     }
 
     private List<ServiceEndpoint> resolveFromSlices(final V1Service service,
@@ -178,7 +186,7 @@ public final class ServiceEndpointDiscovery {
         String serviceUid = StringUtils.trimToNull(service.getMetadata().getUid());
         List<V1EndpointSlice> ownedSlices = new ArrayList<>(slices.size());
         for (V1EndpointSlice slice : slices) {
-            if (Objects.nonNull(slice) && !isStaleOwner(slice, serviceUid)) {
+            if (Objects.nonNull(slice) && !isStaleOwner(slice.getMetadata(), serviceUid)) {
                 ownedSlices.add(slice);
             }
         }
@@ -194,24 +202,26 @@ public final class ServiceEndpointDiscovery {
                                         final Function<List<CoreV1EndpointPort>, CoreV1EndpointPort> binder,
                                         final List<RawCandidate> candidates) {
         List<DiscoveryV1EndpointPort> rawPorts = slice.getPorts();
-        if (CollectionUtils.isNotEmpty(rawPorts) && !hasAnyTcpSlicePort(rawPorts)) {
+        List<CoreV1EndpointPort> tcpPorts = toCoreTcpPorts(rawPorts);
+        if (CollectionUtils.isNotEmpty(rawPorts) && tcpPorts.isEmpty()) {
             return;
         }
-        List<CoreV1EndpointPort> tcpPorts = toCoreTcpPorts(rawPorts);
         CoreV1EndpointPort boundPort = binder.apply(tcpPorts);
-        if (Objects.isNull(boundPort) || Objects.isNull(boundPort.getPort()) || boundPort.getPort() <= 0) {
+        if (Objects.isNull(boundPort) || !isValidPortNumber(boundPort.getPort())) {
             return;
         }
         if (CollectionUtils.isEmpty(slice.getEndpoints())) {
             return;
         }
         int portNumber = boundPort.getPort();
+        String addressType = slice.getAddressType();
         for (V1Endpoint endpoint : slice.getEndpoints()) {
-            appendEndpointCandidates(endpoint, portNumber, candidates);
+            appendEndpointCandidates(addressType, endpoint, portNumber, candidates);
         }
     }
 
-    private void appendEndpointCandidates(final V1Endpoint endpoint,
+    private void appendEndpointCandidates(final String addressType,
+                                          final V1Endpoint endpoint,
                                           final int portNumber,
                                           final List<RawCandidate> candidates) {
         if (Objects.isNull(endpoint) || CollectionUtils.isEmpty(endpoint.getAddresses())) {
@@ -222,7 +232,7 @@ public final class ServiceEndpointDiscovery {
         boolean terminating = Objects.nonNull(conditions) && Boolean.TRUE.equals(conditions.getTerminating());
         String instanceId = podUid(endpoint.getTargetRef());
         for (String address : endpoint.getAddresses()) {
-            String normalized = normalizeAddress(address);
+            String normalized = canonicalSliceAddress(addressType, address);
             if (Objects.nonNull(normalized)) {
                 candidates.add(new RawCandidate(normalized, portNumber, instanceId, ready, terminating));
             }
@@ -231,12 +241,14 @@ public final class ServiceEndpointDiscovery {
 
     private List<ServiceEndpoint> resolveFromEndpoints(final String namespace,
                                                        final String serviceName,
+                                                       final String serviceUid,
                                                        final Function<List<CoreV1EndpointPort>, CoreV1EndpointPort> binder) {
         if (Objects.isNull(endpointsLister)) {
             return Collections.emptyList();
         }
         V1Endpoints endpoints = endpointsLister.namespace(namespace).get(serviceName);
-        if (Objects.isNull(endpoints) || CollectionUtils.isEmpty(endpoints.getSubsets())) {
+        if (Objects.isNull(endpoints) || isStaleOwner(endpoints.getMetadata(), serviceUid)
+                || CollectionUtils.isEmpty(endpoints.getSubsets())) {
             return Collections.emptyList();
         }
         List<RawCandidate> candidates = new ArrayList<>();
@@ -252,12 +264,12 @@ public final class ServiceEndpointDiscovery {
                                          final Function<List<CoreV1EndpointPort>, CoreV1EndpointPort> binder,
                                          final List<RawCandidate> candidates) {
         List<CoreV1EndpointPort> rawPorts = subset.getPorts();
-        if (CollectionUtils.isNotEmpty(rawPorts) && !hasAnyTcpSubsetPort(rawPorts)) {
+        List<CoreV1EndpointPort> tcpPorts = filterTcpPorts(rawPorts);
+        if (CollectionUtils.isNotEmpty(rawPorts) && tcpPorts.isEmpty()) {
             return;
         }
-        List<CoreV1EndpointPort> tcpPorts = filterTcpPorts(rawPorts);
         CoreV1EndpointPort boundPort = binder.apply(tcpPorts);
-        if (Objects.isNull(boundPort) || Objects.isNull(boundPort.getPort()) || boundPort.getPort() <= 0) {
+        if (Objects.isNull(boundPort) || !isValidPortNumber(boundPort.getPort())) {
             return;
         }
         int portNumber = boundPort.getPort();
@@ -276,18 +288,18 @@ public final class ServiceEndpointDiscovery {
             if (Objects.isNull(address)) {
                 continue;
             }
-            String normalized = normalizeAddress(address.getIp());
+            String normalized = canonicalEndpointAddress(address.getIp());
             if (Objects.nonNull(normalized)) {
                 candidates.add(new RawCandidate(normalized, portNumber, podUid(address.getTargetRef()), ready, false));
             }
         }
     }
 
-    private static boolean isStaleOwner(final V1EndpointSlice slice, final String serviceUid) {
-        if (Objects.isNull(serviceUid) || Objects.isNull(slice.getMetadata())) {
+    private static boolean isStaleOwner(final V1ObjectMeta metadata, final String serviceUid) {
+        if (Objects.isNull(serviceUid) || Objects.isNull(metadata)) {
             return false;
         }
-        List<V1OwnerReference> owners = slice.getMetadata().getOwnerReferences();
+        List<V1OwnerReference> owners = metadata.getOwnerReferences();
         if (CollectionUtils.isEmpty(owners)) {
             return false;
         }
@@ -384,7 +396,7 @@ public final class ServiceEndpointDiscovery {
         }
         List<CoreV1EndpointPort> result = new ArrayList<>(ports.size());
         for (DiscoveryV1EndpointPort port : ports) {
-            if (Objects.nonNull(port) && Objects.nonNull(port.getPort()) && port.getPort() > 0 && isTcpProtocol(port.getProtocol())) {
+            if (Objects.nonNull(port) && isValidOrWildcardTcpPort(port.getProtocol(), port.getPort())) {
                 result.add(new CoreV1EndpointPort()
                         .name(port.getName())
                         .port(port.getPort())
@@ -400,41 +412,47 @@ public final class ServiceEndpointDiscovery {
         }
         List<CoreV1EndpointPort> result = new ArrayList<>(ports.size());
         for (CoreV1EndpointPort port : ports) {
-            if (Objects.nonNull(port) && Objects.nonNull(port.getPort()) && port.getPort() > 0 && isTcpProtocol(port.getProtocol())) {
+            if (Objects.nonNull(port) && isValidOrWildcardTcpPort(port.getProtocol(), port.getPort())) {
                 result.add(port);
             }
         }
         return result;
     }
 
-    private static boolean hasAnyTcpSlicePort(final List<DiscoveryV1EndpointPort> ports) {
-        for (DiscoveryV1EndpointPort port : ports) {
-            if (Objects.nonNull(port) && isTcpProtocol(port.getProtocol())) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean isValidPortNumber(final Integer port) {
+        return Objects.nonNull(port) && port >= MIN_PORT && port <= MAX_PORT;
     }
 
-    private static boolean hasAnyTcpSubsetPort(final List<CoreV1EndpointPort> ports) {
-        for (CoreV1EndpointPort port : ports) {
-            if (Objects.nonNull(port) && isTcpProtocol(port.getProtocol())) {
-                return true;
-            }
-        }
-        return false;
+    private static boolean isValidOrWildcardTcpPort(final String protocol, final Integer port) {
+        return isTcpProtocol(protocol) && (Objects.isNull(port) || isValidPortNumber(port));
     }
 
-    private static String normalizeAddress(final String rawAddress) {
+    private static String canonicalSliceAddress(final String addressType, final String rawAddress) {
+        InetAddress inet = parseIpLiteral(rawAddress);
+        if (Objects.isNull(inet)) {
+            return null;
+        }
+        boolean matchesFamily = ADDRESS_TYPE_IPV4.equals(addressType)
+                ? inet instanceof Inet4Address
+                : inet instanceof Inet6Address;
+        return matchesFamily ? InetAddresses.toAddrString(inet) : null;
+    }
+
+    private static String canonicalEndpointAddress(final String rawAddress) {
+        InetAddress inet = parseIpLiteral(rawAddress);
+        return Objects.isNull(inet) ? null : InetAddresses.toAddrString(inet);
+    }
+
+    private static InetAddress parseIpLiteral(final String rawAddress) {
         String trimmed = StringUtils.trimToNull(rawAddress);
         if (Objects.isNull(trimmed)) {
             return null;
         }
         String unbracketed = stripBrackets(trimmed);
-        if (Objects.isNull(unbracketed)) {
+        if (Objects.isNull(unbracketed) || !InetAddresses.isInetAddress(unbracketed)) {
             return null;
         }
-        return unbracketed.indexOf(':') >= 0 ? unbracketed.toLowerCase(Locale.ROOT) : unbracketed;
+        return InetAddresses.forString(unbracketed);
     }
 
     private static String stripBrackets(final String value) {
