@@ -522,7 +522,6 @@ public final class GatewayApiEndpointSliceTest {
     @Test
     @SuppressWarnings("unchecked")
     public void testLateEndpointSliceSupersedesEndpointsFallbackAndRelabelMigratesIndex() {
-        Cache<V1EndpointSlice> sliceCache = newSliceCache();
         Cache<V1Endpoints> endpointsCache = new Cache<>();
         endpointsCache.add(new V1Endpoints()
                 .metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SVC_PRIMARY))
@@ -532,6 +531,7 @@ public final class GatewayApiEndpointSliceTest {
         Cache<V1Service> serviceCache = new Cache<>();
         serviceCache.add(namedService(SVC_PRIMARY, "uid-p"));
         serviceCache.add(namedService(SVC_CANARY, "uid-c"));
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
         HttpRouteParser parser = new HttpRouteParser(
                 new ServiceEndpointDiscovery(sliceCache, new Lister<>(endpointsCache)),
                 new Lister<>(serviceCache), new Lister<>(new Cache<>()));
