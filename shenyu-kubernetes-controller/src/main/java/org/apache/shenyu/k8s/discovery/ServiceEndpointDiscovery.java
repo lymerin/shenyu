@@ -37,6 +37,7 @@ import io.kubernetes.client.openapi.models.V1ServiceSpec;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.k8s.common.PublishedUpstream;
+import org.apache.shenyu.k8s.common.ServicePortUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -76,8 +77,6 @@ public final class ServiceEndpointDiscovery {
     private static final String SERVICE_KIND = "Service";
 
     private static final String POD_KIND = "Pod";
-
-    private static final String TCP_PROTOCOL = "TCP";
 
     private static final String SLASH = "/";
 
@@ -155,7 +154,11 @@ public final class ServiceEndpointDiscovery {
      * Resolve canonical, sorted endpoints for an existing Kubernetes Service.
      *
      * <p>The {@code binder} is invoked once per slice (or Endpoints subset) with TCP-only ports.
-     * Returning {@code null} (or a port with non-positive number) skips that slice/subset.</p>
+     * Each port's number is either in {@code 1..65535} or {@code null} (an unrestricted TCP
+     * wildcard port). Returning {@code null} or a port outside {@code 1..65535} skips that
+     * slice/subset. Returned endpoints include {@link EndpointState#ADMITTED},
+     * {@link EndpointState#NOT_READY}, and {@link EndpointState#DRAINING}; callers must filter
+     * by {@link ServiceEndpoint#state()}.</p>
      *
      * @param service resolved {@link V1Service}
      * @param binder per-slice TCP port binder
@@ -215,12 +218,14 @@ public final class ServiceEndpointDiscovery {
         }
         int portNumber = boundPort.getPort();
         String addressType = slice.getAddressType();
+        String sliceRef = describeMetadata(slice.getMetadata());
         for (V1Endpoint endpoint : slice.getEndpoints()) {
-            appendEndpointCandidates(addressType, endpoint, portNumber, candidates);
+            appendEndpointCandidates(sliceRef, addressType, endpoint, portNumber, candidates);
         }
     }
 
-    private void appendEndpointCandidates(final String addressType,
+    private void appendEndpointCandidates(final String sliceRef,
+                                          final String addressType,
                                           final V1Endpoint endpoint,
                                           final int portNumber,
                                           final List<RawCandidate> candidates) {
@@ -232,9 +237,15 @@ public final class ServiceEndpointDiscovery {
         boolean terminating = Objects.nonNull(conditions) && Boolean.TRUE.equals(conditions.getTerminating());
         String instanceId = podUid(endpoint.getTargetRef());
         for (String address : endpoint.getAddresses()) {
+            if (StringUtils.isBlank(address)) {
+                continue;
+            }
             String normalized = canonicalSliceAddress(addressType, address);
             if (Objects.nonNull(normalized)) {
                 candidates.add(new RawCandidate(normalized, portNumber, instanceId, ready, terminating));
+            } else {
+                LOG.warn("Skipping invalid or mismatched {} endpoint address '{}' in EndpointSlice {}",
+                        addressType, address, sliceRef);
             }
         }
     }
@@ -251,16 +262,18 @@ public final class ServiceEndpointDiscovery {
                 || CollectionUtils.isEmpty(endpoints.getSubsets())) {
             return Collections.emptyList();
         }
+        String endpointsRef = namespace + SLASH + serviceName;
         List<RawCandidate> candidates = new ArrayList<>();
         for (V1EndpointSubset subset : endpoints.getSubsets()) {
             if (Objects.nonNull(subset)) {
-                collectSubsetCandidates(subset, binder, candidates);
+                collectSubsetCandidates(endpointsRef, subset, binder, candidates);
             }
         }
         return normalizeAndSort(candidates);
     }
 
-    private void collectSubsetCandidates(final V1EndpointSubset subset,
+    private void collectSubsetCandidates(final String endpointsRef,
+                                         final V1EndpointSubset subset,
                                          final Function<List<CoreV1EndpointPort>, CoreV1EndpointPort> binder,
                                          final List<RawCandidate> candidates) {
         List<CoreV1EndpointPort> rawPorts = subset.getPorts();
@@ -273,11 +286,12 @@ public final class ServiceEndpointDiscovery {
             return;
         }
         int portNumber = boundPort.getPort();
-        appendAddressCandidates(subset.getAddresses(), portNumber, true, candidates);
-        appendAddressCandidates(subset.getNotReadyAddresses(), portNumber, false, candidates);
+        appendAddressCandidates(endpointsRef, subset.getAddresses(), portNumber, true, candidates);
+        appendAddressCandidates(endpointsRef, subset.getNotReadyAddresses(), portNumber, false, candidates);
     }
 
-    private void appendAddressCandidates(final List<V1EndpointAddress> addresses,
+    private void appendAddressCandidates(final String endpointsRef,
+                                         final List<V1EndpointAddress> addresses,
                                          final int portNumber,
                                          final boolean ready,
                                          final List<RawCandidate> candidates) {
@@ -285,14 +299,20 @@ public final class ServiceEndpointDiscovery {
             return;
         }
         for (V1EndpointAddress address : addresses) {
-            if (Objects.isNull(address)) {
+            if (Objects.isNull(address) || StringUtils.isBlank(address.getIp())) {
                 continue;
             }
             String normalized = canonicalEndpointAddress(address.getIp());
             if (Objects.nonNull(normalized)) {
                 candidates.add(new RawCandidate(normalized, portNumber, podUid(address.getTargetRef()), ready, false));
+            } else {
+                LOG.warn("Skipping invalid endpoint IP '{}' in Endpoints {}", address.getIp(), endpointsRef);
             }
         }
+    }
+
+    private static String describeMetadata(final V1ObjectMeta metadata) {
+        return Objects.isNull(metadata) ? "<unknown>" : metadata.getNamespace() + SLASH + metadata.getName();
     }
 
     private static boolean isStaleOwner(final V1ObjectMeta metadata, final String serviceUid) {
@@ -332,7 +352,7 @@ public final class ServiceEndpointDiscovery {
         String secondary = ADDRESS_TYPE_IPV4.equals(preferred) ? ADDRESS_TYPE_IPV6 : ADDRESS_TYPE_IPV4;
         String chosen = selectFamily(supported, preferred, secondary);
         if (Objects.isNull(chosen)) {
-            return supported;
+            return Collections.emptyList();
         }
         List<V1EndpointSlice> result = new ArrayList<>(supported.size());
         for (V1EndpointSlice slice : supported) {
@@ -424,7 +444,7 @@ public final class ServiceEndpointDiscovery {
     }
 
     private static boolean isValidOrWildcardTcpPort(final String protocol, final Integer port) {
-        return isTcpProtocol(protocol) && (Objects.isNull(port) || isValidPortNumber(port));
+        return ServicePortUtils.isTcpProtocol(protocol) && (Objects.isNull(port) || isValidPortNumber(port));
     }
 
     private static String canonicalSliceAddress(final String addressType, final String rawAddress) {
@@ -449,7 +469,9 @@ public final class ServiceEndpointDiscovery {
             return null;
         }
         String unbracketed = stripBrackets(trimmed);
-        if (Objects.isNull(unbracketed) || !InetAddresses.isInetAddress(unbracketed)) {
+        // Reject scoped IPv6 literals (%zone): they are host-specific and InetAddresses.forString
+        // throws IllegalArgumentException when the named interface does not exist on this host.
+        if (Objects.isNull(unbracketed) || unbracketed.indexOf('%') >= 0 || !InetAddresses.isInetAddress(unbracketed)) {
             return null;
         }
         return InetAddresses.forString(unbracketed);
@@ -460,16 +482,6 @@ public final class ServiceEndpointDiscovery {
             return StringUtils.trimToNull(value.substring(1, value.length() - 1));
         }
         return value;
-    }
-
-    /**
-     * Check whether an endpoint or Service port protocol is TCP (treating {@code null} as TCP).
-     *
-     * @param protocol Kubernetes port protocol, may be null
-     * @return {@code true} when {@code protocol} is null or {@code TCP} (case-insensitive)
-     */
-    public static boolean isTcpProtocol(final String protocol) {
-        return Objects.isNull(protocol) || TCP_PROTOCOL.equalsIgnoreCase(protocol);
     }
 
     private static String podUid(final V1ObjectReference targetRef) {

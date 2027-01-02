@@ -19,6 +19,7 @@ package org.apache.shenyu.k8s;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import io.kubernetes.client.custom.IntOrString;
 import io.kubernetes.client.extended.controller.reconciler.Request;
 import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
@@ -453,6 +454,46 @@ public final class GatewayApiEndpointSliceTest {
         Assertions.assertFalse(overflowConfig.isAllBackendsResolved());
         Assertions.assertEquals(List.of(FAIL_TARGET_URL),
                 overflowConfig.getRouteConfigList().get(0).getUpstreams().stream().map(PublishedUpstream::url).toList());
+
+        JsonObject hugeExponent = JsonParser.parseString(
+                "{\"name\":\"svc-primary\",\"port\":1E500000000,\"weight\":1E500000000}").getAsJsonObject();
+        ShenyuMemoryConfig hugeConfig = parser.parse(routeWithBackends(List.of(hugeExponent)), List.of());
+        Assertions.assertFalse(hugeConfig.isAllBackendsResolved());
+        Assertions.assertEquals("BackendNotFound", hugeConfig.getUnresolvedReason());
+    }
+
+    @Test
+    public void testAllExcludedEndpointsPublishFailTargetToDataPlaneAndPreserveBreakerOnRecovery() {
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
+        sliceCache.add(slice("primary-a", SVC_PRIMARY, PORT_8080,
+                List.of(endpoint("10.0.0.1", true, false, "uid-1"))));
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(namedService(SVC_PRIMARY, "uid-p"));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(sliceCache, new Lister<>(new Cache<>())),
+                new Lister<>(serviceCache), new Lister<>(new Cache<>()));
+
+        TestHarness harness = newHarness();
+        DynamicKubernetesObject route = routeWithBackend(SVC_PRIMARY, PORT_80, 1);
+        apply(harness.repository, parser.parse(route, List.of()));
+        final String breakerKey = openBreaker(lastSelectorId, findCached(lastSelectorId, "10.0.0.1:8080"));
+
+        // Transition all endpoints to excluded states: only fail-target remains routable while breaker stays open.
+        sliceCache.update(slice("primary-a", SVC_PRIMARY, PORT_8080, List.of(
+                endpoint("10.0.0.1", false, false, "uid-1"),
+                endpoint("10.0.0.2", false, true, "uid-2"))));
+        apply(harness.repository, parser.parse(route, List.of()));
+        List<Upstream> activeWhenExcluded = UpstreamCacheManager.getInstance().findUpstreamListBySelectorId(lastSelectorId);
+        Assertions.assertEquals(List.of(FAIL_TARGET_URL), activeWhenExcluded.stream().map(Upstream::getUrl).toList());
+        Assertions.assertTrue(UpstreamCircuitBreaker.getInstance().isBlocking(breakerKey));
+
+        // Restore uid-1 to ready: fail-target is cleared and the existing breaker state survives.
+        sliceCache.update(slice("primary-a", SVC_PRIMARY, PORT_8080,
+                List.of(endpoint("10.0.0.1", true, false, "uid-1"))));
+        apply(harness.repository, parser.parse(route, List.of()));
+        List<Upstream> activeWhenRestored = UpstreamCacheManager.getInstance().findUpstreamListBySelectorId(lastSelectorId);
+        Assertions.assertEquals(List.of("10.0.0.1:8080"), activeWhenRestored.stream().map(Upstream::getUrl).toList());
+        Assertions.assertTrue(UpstreamCircuitBreaker.getInstance().isBlocking(breakerKey));
     }
 
     @Test

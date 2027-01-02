@@ -374,6 +374,46 @@ public final class ServiceEndpointDiscoveryTest {
                 ownerlessResolved);
     }
 
+    @Test
+    public void testScopedIpv6ZoneIdDoesNotThrowAndPreservesSiblingEndpoint() {
+        V1EndpointSlice scopedSlice = slice("slice-v6-scoped", "IPv6",
+                List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint("fe80::1%no_such_zone_999", true, false, "pod-bad-zone"),
+                        endpoint("fe80::1%1", true, false, "pod-num-zone"),
+                        endpoint(IPV6_A, true, false, "pod-ok")),
+                List.of());
+        List<ServiceEndpoint> sliceResolved = discovery(List.of(scopedSlice), null)
+                .resolve(service(SERVICE_UID, List.of("IPv6")), portByName(PORT_NAME));
+        Assertions.assertEquals(List.of(new ServiceEndpoint(IPV6_A, PORT_8080, "pod-ok", EndpointState.ADMITTED)),
+                sliceResolved);
+
+        V1Endpoints scopedEndpoints = endpoints(
+                List.of(new CoreV1EndpointPort().name(PORT_NAME).port(PORT_8080).protocol("TCP")),
+                List.of(new V1EndpointAddress().ip("fe80::1%no_such_zone_999"),
+                        new V1EndpointAddress().ip(IPV6_A)),
+                List.of());
+        List<ServiceEndpoint> fallbackResolved = discovery(List.of(), scopedEndpoints)
+                .resolve(service(SERVICE_UID, List.of("IPv6")), portByName(PORT_NAME));
+        Assertions.assertEquals(List.of(new ServiceEndpoint(IPV6_A, PORT_8080, null, EndpointState.ADMITTED)),
+                fallbackResolved);
+    }
+
+    @Test
+    public void testDualStackStalePrimarySliceFallsBackToOwnedSecondaryFamily() {
+        V1EndpointSlice staleV4 = slice("slice-v4-stale", "IPv4",
+                List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint(IP_A, true, false, "pod-stale")), List.of(serviceOwner(OLD_SERVICE_UID)));
+        V1EndpointSlice ownedV6 = slice("slice-v6-owned", "IPv6",
+                List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint(IPV6_A, true, false, "pod-v6")), List.of(serviceOwner(SERVICE_UID)));
+
+        List<ServiceEndpoint> resolved = discovery(List.of(staleV4, ownedV6), null)
+                .resolve(service(SERVICE_UID, List.of("IPv4", "IPv6")), portByName(PORT_NAME));
+
+        Assertions.assertEquals(List.of(new ServiceEndpoint(IPV6_A, PORT_8080, "pod-v6", EndpointState.ADMITTED)),
+                resolved);
+    }
+
     private static ServiceEndpointDiscovery discovery(final List<V1EndpointSlice> slices, final V1Endpoints fallback) {
         Cache<V1EndpointSlice> sliceCache = new Cache<>();
         sliceCache.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,

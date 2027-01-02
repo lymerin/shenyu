@@ -38,8 +38,6 @@ public final class IngressBackendPort {
 
     private static final Logger LOG = LoggerFactory.getLogger(IngressBackendPort.class);
 
-    private static final String TCP_PROTOCOL = "TCP";
-
     private final String name;
 
     private final Integer number;
@@ -95,7 +93,7 @@ public final class IngressBackendPort {
             return null;
         }
         List<CoreV1EndpointPort> tcpPorts = ports.stream()
-                .filter(port -> isTcp(port.getProtocol()))
+                .filter(port -> ServicePortUtils.isTcpProtocol(port.getProtocol()))
                 .collect(Collectors.toList());
         Collection<V1ServicePort> servicePorts = CollectionUtils.emptyIfNull(service.getSpec().getPorts());
         V1ServicePort servicePort = findMatchingServicePort(servicePorts, declared);
@@ -115,7 +113,7 @@ public final class IngressBackendPort {
             return false;
         }
         for (V1ServicePort servicePort : servicePorts) {
-            if (!isTcp(servicePort.getProtocol()) && declared.number.equals(servicePort.getPort())) {
+            if (!ServicePortUtils.isTcpProtocol(servicePort.getProtocol()) && declared.number.equals(servicePort.getPort())) {
                 return true;
             }
         }
@@ -125,7 +123,7 @@ public final class IngressBackendPort {
     private static V1ServicePort findMatchingServicePort(final Collection<V1ServicePort> servicePorts,
                                                          final IngressBackendPort declared) {
         for (V1ServicePort servicePort : servicePorts) {
-            if (!isTcp(servicePort.getProtocol())) {
+            if (!ServicePortUtils.isTcpProtocol(servicePort.getProtocol())) {
                 continue;
             }
             if (Objects.nonNull(declared.number) && declared.number.equals(servicePort.getPort())) {
@@ -140,9 +138,9 @@ public final class IngressBackendPort {
 
     private static CoreV1EndpointPort findEndpointPortByName(final List<CoreV1EndpointPort> tcpPorts,
                                                              final String servicePortName) {
-        String normalized = normalizePortName(servicePortName);
+        String normalized = ServicePortUtils.normalizePortName(servicePortName);
         for (CoreV1EndpointPort endpointPort : tcpPorts) {
-            if (normalized.equals(normalizePortName(endpointPort.getName()))) {
+            if (normalized.equals(ServicePortUtils.normalizePortName(endpointPort.getName()))) {
                 return endpointPort;
             }
         }
@@ -162,14 +160,6 @@ public final class IngressBackendPort {
         }
         LOG.warn("No TCP endpoint port matched undeclared backend port {}", declared);
         return null;
-    }
-
-    private static boolean isTcp(final String protocol) {
-        return Objects.isNull(protocol) || TCP_PROTOCOL.equals(protocol);
-    }
-
-    private static String normalizePortName(final String portName) {
-        return StringUtils.isBlank(portName) ? "" : portName.trim();
     }
 
     /**
