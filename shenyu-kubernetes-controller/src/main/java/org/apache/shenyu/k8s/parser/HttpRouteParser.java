@@ -56,6 +56,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -1156,14 +1157,20 @@ public class HttpRouteParser {
             return null;
         }
         try {
-            BigDecimal value = new BigDecimal(element.getAsString()).stripTrailingZeros();
-            if (value.signum() < 0 || value.scale() > 0) {
+            BigDecimal value = new BigDecimal(element.getAsString());
+            if (value.signum() < 0) {
                 return null;
             }
-            if (value.compareTo(MAX_INT_DECIMAL) > 0) {
-                return Integer.MAX_VALUE;
+            if (value.signum() == 0) {
+                return 0;
             }
-            return value.intValueExact();
+            if (value.scale() > 0) {
+                if (value.precision() <= value.scale()) {
+                    return null;
+                }
+                value = value.setScale(0, RoundingMode.UNNECESSARY);
+            }
+            return value.compareTo(MAX_INT_DECIMAL) > 0 ? Integer.MAX_VALUE : value.intValueExact();
         } catch (NumberFormatException | ArithmeticException ex) {
             return null;
         }

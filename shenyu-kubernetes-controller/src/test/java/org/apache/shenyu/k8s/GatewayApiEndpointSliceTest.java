@@ -460,6 +460,29 @@ public final class GatewayApiEndpointSliceTest {
         ShenyuMemoryConfig hugeConfig = parser.parse(routeWithBackends(List.of(hugeExponent)), List.of());
         Assertions.assertFalse(hugeConfig.isAllBackendsResolved());
         Assertions.assertEquals("BackendNotFound", hugeConfig.getUnresolvedReason());
+
+        sliceCache.add(slice("canary-a", SVC_CANARY, PORT_8080, List.of(endpoint("10.1.0.1", true, false, "c1"))));
+        serviceCache.add(namedService(SVC_CANARY, "uid-c"));
+        for (String rawWeight : List.of("1E500000000", "100E2147483647")) {
+            JsonObject saturatedWeight = JsonParser.parseString(
+                    "{\"name\":\"svc-primary\",\"port\":80,\"weight\":" + rawWeight + "}").getAsJsonObject();
+            ShenyuMemoryConfig saturatedConfig = parser.parse(
+                    routeWithBackends(List.of(saturatedWeight, backendRef(SVC_CANARY, PORT_80, 1))), List.of());
+            Assertions.assertTrue(saturatedConfig.isAllBackendsResolved());
+            List<PublishedUpstream> upstreams = saturatedConfig.getRouteConfigList().get(0).getUpstreams();
+            Assertions.assertEquals(List.of("10.0.0.1:8080", "10.1.0.1:8080"),
+                    upstreams.stream().map(PublishedUpstream::url).toList());
+            Assertions.assertEquals(List.of(Integer.MAX_VALUE, 1),
+                    upstreams.stream().map(PublishedUpstream::weight).toList());
+        }
+
+        JsonObject zeroExponentWeight = JsonParser.parseString(
+                "{\"name\":\"svc-primary\",\"port\":80,\"weight\":0E500000000}").getAsJsonObject();
+        ShenyuMemoryConfig zeroExponentConfig = parser.parse(
+                routeWithBackends(List.of(zeroExponentWeight, backendRef(SVC_CANARY, PORT_80, 1))), List.of());
+        Assertions.assertTrue(zeroExponentConfig.isAllBackendsResolved());
+        Assertions.assertEquals(List.of("10.1.0.1:8080"),
+                zeroExponentConfig.getRouteConfigList().get(0).getUpstreams().stream().map(PublishedUpstream::url).toList());
     }
 
     @Test
