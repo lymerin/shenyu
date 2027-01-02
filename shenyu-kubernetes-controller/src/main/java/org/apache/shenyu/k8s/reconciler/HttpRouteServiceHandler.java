@@ -37,16 +37,16 @@ public final class HttpRouteServiceHandler extends HttpRouteBackendHandler imple
 
     @Override
     public void onAdd(final V1Service service) {
-        enqueueAffectedRoutes(namespaceOf(service.getMetadata()), nameOf(service.getMetadata()));
+        enqueueByResourceName(service);
     }
 
     @Override
     public void onUpdate(final V1Service oldService, final V1Service newService) {
-        enqueueAffectedRoutes(namespaceOf(newService.getMetadata()), nameOf(newService.getMetadata()));
+        enqueueByResourceName(newService);
     }
 
     @Override
     public void onDelete(final V1Service service, final boolean unknownState) {
-        enqueueAffectedRoutes(namespaceOf(service.getMetadata()), nameOf(service.getMetadata()));
+        enqueueByResourceName(service);
     }
 }

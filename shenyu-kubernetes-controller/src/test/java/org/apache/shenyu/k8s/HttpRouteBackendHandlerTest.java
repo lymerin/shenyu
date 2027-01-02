@@ -236,6 +236,21 @@ public final class HttpRouteBackendHandlerTest {
         Assertions.assertEquals("test-route", captor.getValue().getName());
     }
 
+    /** Null delete payloads from DeletedFinalStateUnknown must not throw in any backend handler. */
+    @Test
+    public void testNullDeletePayloadIsIgnoredAcrossAllBackendHandlers() {
+        Indexer<DynamicKubernetesObject> indexer = mock(Indexer.class);
+        when(indexer.getIndexers()).thenReturn(new HashMap<>(Map.of()));
+        SharedIndexInformer<DynamicKubernetesObject> informer = mockRouteInformer(indexer);
+        RateLimitingQueue<Request> queue = mock(RateLimitingQueue.class);
+
+        new HttpRouteServiceHandler(informer, queue).onDelete(null, true);
+        new HttpRouteEndpointsHandler(informer, queue).onDelete(null, true);
+        new HttpRouteEndpointSliceHandler(informer, queue).onDelete(null, true);
+
+        verify(queue, never()).add(any(Request.class));
+    }
+
     private V1Service buildService() {
         return new V1ServiceBuilder()
                 .withNewMetadata().withNamespace(NAMESPACE).withName(SERVICE_NAME).endMetadata().build();

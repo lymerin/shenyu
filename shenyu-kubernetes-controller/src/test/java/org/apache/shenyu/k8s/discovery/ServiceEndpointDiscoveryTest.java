@@ -283,6 +283,46 @@ public final class ServiceEndpointDiscoveryTest {
         Assertions.assertTrue(resolved.isEmpty(), "Slice with null addressType must be skipped");
     }
 
+    @Test
+    public void testAddressesAreTrimmedUnbracketedAndIpv6LowercasedForDedup() {
+        V1EndpointSlice v4Slice = slice("slice-v4-space", "IPv4",
+                List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint(" 10.0.0.1 ", true, false, "pod-a"),
+                        endpoint("10.0.0.1", true, false, "pod-a")),
+                List.of());
+        List<ServiceEndpoint> v4Resolved = discovery(List.of(v4Slice), null)
+                .resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
+        Assertions.assertEquals(List.of(new ServiceEndpoint("10.0.0.1", PORT_8080, "pod-a", EndpointState.ADMITTED)),
+                v4Resolved);
+
+        V1EndpointSlice v6Slice = slice("slice-v6-case", "IPv6",
+                List.of(slicePort(PORT_NAME, PORT_8080, "TCP")),
+                List.of(endpoint("2001:DB8::1", true, false, "pod-v6"),
+                        endpoint("[2001:db8::1]", true, false, "pod-v6")),
+                List.of());
+        List<ServiceEndpoint> v6Resolved = discovery(List.of(v6Slice), null)
+                .resolve(service(SERVICE_UID, List.of("IPv6")), portByName(PORT_NAME));
+        Assertions.assertEquals(List.of(new ServiceEndpoint("2001:db8::1", PORT_8080, "pod-v6", EndpointState.ADMITTED)),
+                v6Resolved);
+        Assertions.assertEquals("[2001:db8::1]:8080", v6Resolved.get(0).toAuthority());
+    }
+
+    @Test
+    public void testNullPortTcpSliceEntryAllowsPortlessBinderWhileSkippingNamedBinder() {
+        V1EndpointSlice tcpWildcard = slice("slice-tcp-null-port", "IPv4",
+                List.of(new DiscoveryV1EndpointPort().protocol("TCP")),
+                List.of(endpoint(IP_A, true, false, "pod-a")), List.of());
+        ServiceEndpointDiscovery discovery = discovery(List.of(tcpWildcard), null);
+
+        List<ServiceEndpoint> portlessResolved = discovery.resolve(service(SERVICE_UID, List.of()),
+                tcpPorts -> tcpPorts.isEmpty() ? new CoreV1EndpointPort().port(PORT_8080) : null);
+        Assertions.assertEquals(List.of(new ServiceEndpoint(IP_A, PORT_8080, "pod-a", EndpointState.ADMITTED)),
+                portlessResolved);
+
+        List<ServiceEndpoint> namedResolved = discovery.resolve(service(SERVICE_UID, List.of()), portByName(PORT_NAME));
+        Assertions.assertTrue(namedResolved.isEmpty());
+    }
+
     private static ServiceEndpointDiscovery discovery(final List<V1EndpointSlice> slices, final V1Endpoints fallback) {
         Cache<V1EndpointSlice> sliceCache = new Cache<>();
         sliceCache.addIndexers(Map.of(ServiceEndpointDiscovery.SERVICE_NAME_INDEX,

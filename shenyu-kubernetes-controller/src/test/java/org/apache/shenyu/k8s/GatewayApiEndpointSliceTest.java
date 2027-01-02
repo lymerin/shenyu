@@ -358,6 +358,68 @@ public final class GatewayApiEndpointSliceTest {
                 config.getRouteConfigList().get(0).getUpstreams().stream().map(PublishedUpstream::url).toList());
     }
 
+    @Test
+    public void testNegativeAndNonNumericBackendWeightsDoNotReceiveTrafficOrThrow() {
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
+        sliceCache.add(slice("primary-a", SVC_PRIMARY, PORT_8080, List.of(endpoint("10.0.0.1", true, false, "p1"))));
+        sliceCache.add(slice("canary-a", SVC_CANARY, PORT_8080, List.of(endpoint("10.1.0.1", true, false, "c1"))));
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(namedService(SVC_PRIMARY, "uid-p"));
+        serviceCache.add(namedService(SVC_CANARY, "uid-c"));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(sliceCache, new Lister<>(new Cache<>())),
+                new Lister<>(serviceCache), new Lister<>(new Cache<>()));
+
+        JsonObject invalidWeight = new JsonObject();
+        invalidWeight.addProperty("name", SVC_CANARY);
+        invalidWeight.addProperty("port", PORT_80);
+        invalidWeight.addProperty("weight", "invalid");
+        ShenyuMemoryConfig config = parser.parse(routeWithBackends(List.of(
+                backendRef(SVC_PRIMARY, PORT_80, 1),
+                backendRef(SVC_CANARY, PORT_80, -5),
+                invalidWeight)), List.of());
+
+        Assertions.assertTrue(config.isAllBackendsResolved());
+        List<PublishedUpstream> upstreams = config.getRouteConfigList().get(0).getUpstreams();
+        Assertions.assertEquals(List.of("10.0.0.1:8080"),
+                upstreams.stream().map(PublishedUpstream::url).toList());
+    }
+
+    @Test
+    public void testWhitespacePortNamesNormalizeConsistently() {
+        Cache<V1EndpointSlice> sliceCache = newSliceCache();
+        sliceCache.add(slice("primary-a", SVC_PRIMARY, PORT_8080, List.of(endpoint("10.0.0.1", true, false, "p1"))));
+        V1EndpointSlice blankPortSlice = new V1EndpointSlice()
+                .metadata(new V1ObjectMeta().namespace(NAMESPACE).name("canary-a")
+                        .labels(Map.of(SERVICE_LABEL, SVC_CANARY)))
+                .addressType("IPv4")
+                .ports(List.of(new DiscoveryV1EndpointPort().port(PORT_8081).protocol("TCP")))
+                .endpoints(List.of(endpoint("10.1.0.1", true, false, "c1")));
+        sliceCache.add(blankPortSlice);
+        Cache<V1Service> serviceCache = new Cache<>();
+        serviceCache.add(new V1Service()
+                .metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SVC_PRIMARY).uid("uid-p"))
+                .spec(new V1ServiceSpec().ports(List.of(
+                        new V1ServicePort().name(" " + PORT_NAME + " ").protocol("TCP")
+                                .port(PORT_80).targetPort(new IntOrString("web"))))));
+        serviceCache.add(new V1Service()
+                .metadata(new V1ObjectMeta().namespace(NAMESPACE).name(SVC_CANARY).uid("uid-c"))
+                .spec(new V1ServiceSpec().ports(List.of(
+                        new V1ServicePort().name("   ").protocol("TCP")
+                                .port(PORT_80).targetPort(new IntOrString(PORT_8081))))));
+        HttpRouteParser parser = new HttpRouteParser(
+                new ServiceEndpointDiscovery(sliceCache, new Lister<>(new Cache<>())),
+                new Lister<>(serviceCache), new Lister<>(new Cache<>()));
+
+        ShenyuMemoryConfig config = parser.parse(routeWithBackends(List.of(
+                backendRef(SVC_PRIMARY, PORT_80, 1),
+                backendRef(SVC_CANARY, PORT_80, 1))), List.of());
+
+        Assertions.assertTrue(config.isAllBackendsResolved());
+        Assertions.assertEquals(List.of("10.0.0.1:8080", "10.1.0.1:8081"),
+                config.getRouteConfigList().get(0).getUpstreams().stream().map(PublishedUpstream::url).toList());
+    }
+
     private void apply(final ShenyuCacheRepository repository, final ShenyuMemoryConfig config) {
         IngressConfiguration routeConfig = config.getRouteConfigList().get(0);
         SelectorData selector = routeConfig.getSelectorData();

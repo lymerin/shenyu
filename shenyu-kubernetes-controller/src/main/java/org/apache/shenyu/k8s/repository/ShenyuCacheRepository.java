@@ -28,7 +28,6 @@ import org.apache.shenyu.common.dto.convert.selector.DivideUpstream;
 import org.apache.shenyu.common.enums.PluginEnum;
 import org.apache.shenyu.common.utils.GsonUtils;
 import org.apache.shenyu.k8s.common.PublishedUpstream;
-import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 import org.apache.shenyu.loadbalancer.cache.UpstreamCacheManager;
 import org.apache.shenyu.loadbalancer.entity.Upstream;
 import org.apache.shenyu.plugin.base.cache.BaseDataCache;
@@ -351,11 +350,8 @@ public class ShenyuCacheRepository {
             if (Objects.isNull(upstream)) {
                 continue;
             }
-            PublishedUpstream normalized = upstream.isAdmitted()
-                    ? PublishedUpstream.admitted(upstream.url(), upstream.protocol(), upstream.weight(), upstream.instanceId())
-                    : PublishedUpstream.excluded(upstream.url(), upstream.protocol(), upstream.instanceId(), upstream.draining());
-            grouped.computeIfAbsent(new UpstreamKey(normalized.protocol(), normalized.url()), key -> new ArrayList<>())
-                    .add(normalized);
+            grouped.computeIfAbsent(new UpstreamKey(upstream.protocol(), upstream.url()), key -> new ArrayList<>())
+                    .add(upstream);
         }
         if (grouped.isEmpty()) {
             return Collections.emptyList();
@@ -380,7 +376,7 @@ public class ShenyuCacheRepository {
             admittedInstanceId = minNonNull(admittedInstanceId, entry.instanceId());
         }
         if (hasAdmitted) {
-            int weight = (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, admittedWeight));
+            int weight = (int) Math.max(0L, Math.min(Integer.MAX_VALUE, admittedWeight));
             return PublishedUpstream.admitted(key.url(), key.protocol(), weight, admittedInstanceId);
         }
         return mergeExcludedGroup(key, entries);
@@ -409,7 +405,7 @@ public class ShenyuCacheRepository {
             // Prefer notReady over draining to preserve circuit-breaker state for pods expected to recover.
             return !candidate.draining();
         }
-        return ServiceEndpointDiscovery.compareInstanceId(candidate.instanceId(), current.instanceId()) < 0;
+        return PublishedUpstream.compareInstanceId(candidate.instanceId(), current.instanceId()) < 0;
     }
 
     private static String minNonNull(final String current, final String candidate) {

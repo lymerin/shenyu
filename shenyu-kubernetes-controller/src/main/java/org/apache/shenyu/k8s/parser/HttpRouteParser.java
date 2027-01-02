@@ -28,6 +28,7 @@ import io.kubernetes.client.openapi.models.V1Service;
 import io.kubernetes.client.openapi.models.V1ServicePort;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.apache.shenyu.common.dto.ConditionData;
 import org.apache.shenyu.common.dto.RuleData;
 import org.apache.shenyu.common.dto.SelectorData;
@@ -100,6 +101,8 @@ public class HttpRouteParser {
     private static final String FIELD_NAME = "name";
 
     private static final String FIELD_VALUE = "value";
+
+    private static final String FIELD_WEIGHT = "weight";
 
     private static final String FIELD_PORT = "port";
 
@@ -957,7 +960,7 @@ public class HttpRouteParser {
         List<PublishedUpstream> upstreams = new ArrayList<>();
         for (ResolvedBackend backend : backends) {
             int count = backend.endpoints.size();
-            if (count == 0) {
+            if (count == 0 || backend.declaredWeight <= 0) {
                 continue;
             }
             // If the capped scale leaves less than one unit per endpoint, keeping every endpoint routable
@@ -1012,8 +1015,7 @@ public class HttpRouteParser {
             return BackendRefOutcome.ok(List.of(), List.of(), 0);
         }
         // An omitted weight defaults to 1
-        int weight = backendRef.has("weight") && backendRef.get("weight").isJsonPrimitive()
-                ? backendRef.get("weight").getAsInt() : 1;
+        int weight = parseBackendWeight(backendRef);
         String backendNamespace = JsonFields.getString(backendRef, "namespace");
         if (Objects.isNull(backendNamespace)) {
             backendNamespace = namespace;
@@ -1065,7 +1067,7 @@ public class HttpRouteParser {
                     Objects.isNull(backendRefPort) ? "the multiple ports of the service" : backendRefPort);
             return null;
         }
-        String servicePortName = Objects.toString(selected.getName(), "");
+        String servicePortName = normalizePortName(selected.getName());
         return tcpPorts -> matchEndpointPortByName(tcpPorts, servicePortName);
     }
 
@@ -1089,7 +1091,7 @@ public class HttpRouteParser {
             return BackendRefOutcome.unresolved(GatewayApiConstants.REASON_BACKEND_NOT_FOUND, weight, excluded);
         }
         // Spec: weight 0 removes the backend from rotation.
-        if (weight == 0) {
+        if (weight <= 0) {
             return BackendRefOutcome.ok(List.of(), List.of(), 0);
         }
         return BackendRefOutcome.ok(admitted, excluded, weight);
@@ -1102,13 +1104,28 @@ public class HttpRouteParser {
         return service.getSpec().getPorts();
     }
 
+    private static int parseBackendWeight(final JsonObject backendRef) {
+        if (Objects.isNull(backendRef) || !backendRef.has(FIELD_WEIGHT) || backendRef.get(FIELD_WEIGHT).isJsonNull()) {
+            return 1;
+        }
+        Long raw = JsonFields.getLong(backendRef, FIELD_WEIGHT);
+        if (Objects.isNull(raw) || raw <= 0L) {
+            return 0;
+        }
+        return (int) Math.min(Integer.MAX_VALUE, raw);
+    }
+
+    private static String normalizePortName(final String portName) {
+        return StringUtils.isBlank(portName) ? "" : portName.trim();
+    }
+
     private static CoreV1EndpointPort matchEndpointPortByName(final List<CoreV1EndpointPort> tcpPorts,
                                                               final String expectedName) {
         if (tcpPorts.isEmpty()) {
             return null;
         }
         for (CoreV1EndpointPort endpointPort : tcpPorts) {
-            if (expectedName.equals(Objects.toString(endpointPort.getName(), ""))) {
+            if (expectedName.equals(normalizePortName(endpointPort.getName()))) {
                 return endpointPort;
             }
         }

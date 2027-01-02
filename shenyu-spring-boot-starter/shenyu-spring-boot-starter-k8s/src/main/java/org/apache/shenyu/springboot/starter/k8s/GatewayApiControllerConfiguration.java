@@ -136,7 +136,7 @@ public class GatewayApiControllerConfiguration {
      * HTTPRoute and core resource informers; Services map backendRef ports and Namespace labels control attachment.
      *
      * @param apiClient the Kubernetes API client
-     * @return the HTTPRoute, Service, Endpoints and Namespace SharedInformerFactory
+     * @return the HTTPRoute, Service, Endpoints, EndpointSlice and Namespace SharedInformerFactory
      */
     @Bean("httproute-shared-informer-factory")
     public SharedInformerFactory httpRouteSharedInformerFactory(final ApiClient apiClient) {
@@ -326,7 +326,7 @@ public class GatewayApiControllerConfiguration {
     /**
      * Enqueues routes whose backend Service Endpoints changed; a manager dependency so indexers register first.
      *
-     * @param httpRouteFactory the HTTPRoute, Service, Endpoints and Namespace SharedInformerFactory
+     * @param httpRouteFactory the HTTPRoute, Service, Endpoints, EndpointSlice and Namespace SharedInformerFactory
      * @param httpRouteWorkQueue the HTTPRoute controller work queue
      * @return the registered Endpoints event handler
      */
@@ -367,7 +367,7 @@ public class GatewayApiControllerConfiguration {
     /**
      * Service port/targetPort edits do not touch Endpoints, so they need their own trigger.
      *
-     * @param httpRouteFactory the HTTPRoute, Service, Endpoints and Namespace SharedInformerFactory
+     * @param httpRouteFactory the HTTPRoute, Service, Endpoints, EndpointSlice and Namespace SharedInformerFactory
      * @param httpRouteWorkQueue the HTTPRoute controller work queue
      * @return the registered Service event handler
      */
@@ -526,7 +526,7 @@ public class GatewayApiControllerConfiguration {
      *
      * @param gatewayClassFactory the GatewayClass SharedInformerFactory
      * @param gatewayFactory the Gateway SharedInformerFactory
-     * @param httpRouteFactory the HTTPRoute, Service, Endpoints and Namespace SharedInformerFactory
+     * @param httpRouteFactory the HTTPRoute, Service, Endpoints, EndpointSlice and Namespace SharedInformerFactory
      * @param referenceGrantFactory the ReferenceGrant SharedInformerFactory
      * @param gatewayClassController the GatewayClass controller (for its work queue)
      * @param gatewayController the Gateway controller (for its work queue)

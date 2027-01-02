@@ -34,16 +34,16 @@ public final class HttpRouteEndpointsHandler extends HttpRouteBackendHandler imp
 
     @Override
     public void onAdd(final V1Endpoints endpoints) {
-        enqueueAffectedRoutes(namespaceOf(endpoints.getMetadata()), nameOf(endpoints.getMetadata()));
+        enqueueByResourceName(endpoints);
     }
 
     @Override
     public void onUpdate(final V1Endpoints oldEndpoints, final V1Endpoints newEndpoints) {
-        enqueueAffectedRoutes(namespaceOf(newEndpoints.getMetadata()), nameOf(newEndpoints.getMetadata()));
+        enqueueByResourceName(newEndpoints);
     }
 
     @Override
     public void onDelete(final V1Endpoints endpoints, final boolean unknownState) {
-        enqueueAffectedRoutes(namespaceOf(endpoints.getMetadata()), nameOf(endpoints.getMetadata()));
+        enqueueByResourceName(endpoints);
     }
 }

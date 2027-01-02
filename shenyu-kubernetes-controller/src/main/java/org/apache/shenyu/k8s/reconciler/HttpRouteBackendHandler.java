@@ -19,6 +19,7 @@ package org.apache.shenyu.k8s.reconciler;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import io.kubernetes.client.common.KubernetesObject;
 import io.kubernetes.client.extended.controller.reconciler.Request;
 import io.kubernetes.client.extended.workqueue.RateLimitingQueue;
 import io.kubernetes.client.informer.SharedIndexInformer;
@@ -94,12 +95,21 @@ abstract class HttpRouteBackendHandler {
     }
 
     /** Null-safe accessors so each event callback stays a one-liner. */
+    static V1ObjectMeta metadataOf(final KubernetesObject resource) {
+        return Objects.isNull(resource) ? null : resource.getMetadata();
+    }
+
     static String namespaceOf(final V1ObjectMeta metadata) {
         return Objects.isNull(metadata) ? null : metadata.getNamespace();
     }
 
     static String nameOf(final V1ObjectMeta metadata) {
         return Objects.isNull(metadata) ? null : metadata.getName();
+    }
+
+    final void enqueueByResourceName(final KubernetesObject resource) {
+        V1ObjectMeta metadata = metadataOf(resource);
+        enqueueAffectedRoutes(namespaceOf(metadata), nameOf(metadata));
     }
 
     /**

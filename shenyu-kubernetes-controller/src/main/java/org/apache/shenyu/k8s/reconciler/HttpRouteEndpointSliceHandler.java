@@ -24,7 +24,7 @@ import io.kubernetes.client.informer.SharedIndexInformer;
 import io.kubernetes.client.openapi.models.V1EndpointSlice;
 import io.kubernetes.client.openapi.models.V1ObjectMeta;
 import io.kubernetes.client.util.generic.dynamic.DynamicKubernetesObject;
-import org.apache.shenyu.k8s.common.GatewayApiConstants;
+import org.apache.shenyu.k8s.discovery.ServiceEndpointDiscovery;
 
 import java.util.Map;
 import java.util.Objects;
@@ -65,13 +65,9 @@ public final class HttpRouteEndpointSliceHandler extends HttpRouteBackendHandler
         enqueueAffectedRoutes(namespaceOf(metadata), serviceNameOf(metadata));
     }
 
-    private static V1ObjectMeta metadataOf(final V1EndpointSlice slice) {
-        return Objects.isNull(slice) ? null : slice.getMetadata();
-    }
-
     private static String serviceNameOf(final V1ObjectMeta metadata) {
         Map<String, String> labels = Objects.isNull(metadata) ? null : metadata.getLabels();
-        return Objects.isNull(labels) ? null : labels.get(GatewayApiConstants.ENDPOINT_SLICE_SERVICE_LABEL);
+        return Objects.isNull(labels) ? null : labels.get(ServiceEndpointDiscovery.SERVICE_NAME_LABEL);
     }
 
     private static boolean sameService(final V1ObjectMeta left, final V1ObjectMeta right) {

@@ -809,6 +809,19 @@ public final class ShenyuCacheRepositoryTest {
     }
 
     @Test
+    public void testPublishedUpstreamEnforcesWeightAndInstanceIdInvariants() {
+        PublishedUpstream negative = PublishedUpstream.admitted(UPSTREAM_A, HTTP_PROTOCOL, -5, "  uid-b  ");
+        Assertions.assertEquals(0, negative.weight());
+        Assertions.assertEquals("uid-b", negative.instanceId());
+        Assertions.assertTrue(negative.isAdmitted());
+
+        Assertions.assertTrue(PublishedUpstream.compareInstanceId("uid-a", "uid-b") < 0);
+        Assertions.assertTrue(PublishedUpstream.compareInstanceId("uid-z", null) < 0);
+        Assertions.assertTrue(PublishedUpstream.compareInstanceId(null, "uid-a") > 0);
+        Assertions.assertEquals(0, PublishedUpstream.compareInstanceId(null, null));
+    }
+
+    @Test
     public void testDefaultBackendSelectorIdHandoffRepublishesIdenticalUpstreams() {
         TestHarness harness = newHarness();
         PublishedUpstream first = PublishedUpstream.of(UPSTREAM_A, HTTP_PROTOCOL, DEFAULT_WEIGHT);
